@@ -147,15 +147,26 @@ escape values containing semicolons or braces.
 | `queryTag` | | JSON object sent as Chargewire's query tag |
 | `oauthTimeoutSeconds`, `oauthBrowser` | `300`, system browser | Browser sign-in deadline and browser executable (`none` prints the URL) |
 | `ResumeTimeout` | `600` | Seconds to keep retrying while a stopped server starts again (it answers `server_resuming`); `0` turns the retry off |
+| `LoginTimeout` | `30` | Seconds to wait for the server to answer while connecting; `0` waits without a limit. Wins over `SQL_ATTR_LOGIN_TIMEOUT` |
 | `StringColumnLength` | `1024` fallback | Variable-length column size |
 | `UseWideChar` | `true` Windows; `false` Unix | Report strings as wide ODBC types |
 
 Browser and certificate sign-in require the corresponding server capabilities. Password
 and certificate credentials renew through the native client; external access tokens and
-browser sign-ins need fresh credentials when they expire. `SQL_ATTR_LOGIN_TIMEOUT`
-bounds the TCP connection and TLS handshake, not the sign-in itself: a server that is
-resuming may hold a sign-in up to 25 s before answering. `SQL_ATTR_QUERY_TIMEOUT` sets the
+browser sign-ins need fresh credentials when they expire. `SQL_ATTR_QUERY_TIMEOUT` sets the
 server statement timeout.
+
+The login timeout ends the wait for a server that can't be reached, or that takes the connection
+and never answers: `LoginTimeout` in the connection string or DSN, otherwise
+`SQL_ATTR_LOGIN_TIMEOUT` when the application sets it, otherwise 30 seconds. `0` means no limit.
+It covers the connection, the TLS handshake and the server's first answer. A sign-in gets at least
+30 seconds, since a server that is resuming may hold one up to 25 s; the retries for a resuming server
+(`ResumeTimeout`), a browser sign-in (`oauthTimeoutSeconds`) and statements have limits of their own.
+
+A connection option the driver doesn't know is ignored with a warning: the connection succeeds with
+`SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`, naming the option and the nearest one there is. The
+keywords ODBC driver managers, Excel and OLE DB add for themselves (`DSN`, `APP`, `WSID`,
+`Trusted_Connection` and the like) are ignored silently.
 
 **A server that was stopped and is starting again** (for example a cluster that a hosting
 service stopped while idle and wakes on the first sign-in) answers `server_resuming` until it
@@ -189,7 +200,8 @@ Product wrappers pin this repository as a submodule, set `CHARGEWIRE_ODBC_PROFIL
 The profile implements `GetDriverProfile`, `TranslateProductUri` and
 `InitializeProductSession` from [driver_profile.h](chargewire/driver_profile.h).
 A profile may also set `default_port_for_host`, which picks the default port for a `host`
-given without a `port` (otherwise every host gets the profile's `default_port`).
+given without a `port` (otherwise every host gets the profile's `default_port`), and
+`uri_scheme`, the scheme error messages tell people to use.
 `CHARGEWIRE_ODBC_PROFILE_TEST_SOURCES` adds wrapper tests to the same unit binary.
 The reusable CI workflow runs the same core suites, optional wrapper suites, packaging,
 signing and release gates. Wrappers ship one self-contained library, without a separate

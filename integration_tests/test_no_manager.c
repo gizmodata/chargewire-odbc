@@ -139,6 +139,31 @@ int main(void) {
     fprintf(stderr, "FAIL: SQLDriverConnect (rc=%d) [%s] %s\n", (int)rc, state, msg);
     return 1;
   }
+  if (rc != SQL_SUCCESS) FAIL("SQLDriverConnect with only known options: rc=%d, expected SQL_SUCCESS", (int)rc);
+
+  printf("\n--- An unknown connection option: connected, with a warning that names it ---\n");
+  {
+    SQLHDBC warned = SQL_NULL_HDBC;
+    SQLCHAR state[8], msg[1024];
+    char misspelled[1200];
+    snprintf(misspelled, sizeof(misspelled), "%s;defaultCatalogue=not-shown", conn);
+    if (!SQL_SUCCEEDED(pAllocHandle(SQL_HANDLE_DBC, env, &warned))) {
+      FAIL("allocate a second connection");
+    } else {
+      rc = pDriverConnect(warned, NULL, (SQLCHAR *)misspelled, SQL_NTS, NULL, 0, NULL, SQL_DRIVER_NOPROMPT);
+      diag(SQL_HANDLE_DBC, warned, state, msg, sizeof(msg));
+      if (rc != SQL_SUCCESS_WITH_INFO || strcmp((const char *)state, "01S00") != 0 ||
+          !strstr((const char *)msg, "defaultCatalogue is not known and was ignored. Did you mean defaultCatalog?") ||
+          strstr((const char *)msg, "not-shown")) {
+        FAIL("expected SQL_SUCCESS_WITH_INFO [01S00], got rc=%d [%s] %s", (int)rc, state, msg);
+      } else {
+        printf("  [%s] %s\n", state, msg);
+      }
+      if (SQL_SUCCEEDED(rc)) pDisconnect(warned);
+      pFreeHandle(SQL_HANDLE_DBC, warned);
+    }
+  }
+
   if (!SQL_SUCCEEDED(pAllocHandle(SQL_HANDLE_STMT, dbc, &stmt))) {
     fprintf(stderr, "FAIL: allocate a statement\n");
     return 1;

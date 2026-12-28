@@ -36,7 +36,10 @@ set(Boost_USE_STATIC_LIBS ON)
 find_package(Boost 1.85 CONFIG REQUIRED COMPONENTS json url locale)
 find_package(ODBC REQUIRED)
 find_path(RapidJSON_INCLUDE_DIRS rapidjson/document.h REQUIRED)
-include_directories(${Boost_INCLUDE_DIRS} ${ODBC_INCLUDE_DIRS} ${RapidJSON_INCLUDE_DIRS})
+include_directories(${Boost_INCLUDE_DIRS} ${RapidJSON_INCLUDE_DIRS})
+# OpenSSL's headers first: Homebrew's include directory, where unixODBC's are, also has those of
+# its default OpenSSL (4), which are not the ones of the library linked here (openssl@3).
+include_directories(SYSTEM ${OPENSSL_INCLUDE_DIR} ${ODBC_INCLUDE_DIRS})
 # The driver and pyodbc both use unixODBC, including on macOS (16-bit SQLWCHAR).
 include(FetchContent)
 FetchContent_Declare(googletest URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip DOWNLOAD_EXTRACT_TIMESTAMP TRUE)

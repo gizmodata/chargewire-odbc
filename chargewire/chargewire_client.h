@@ -39,6 +39,11 @@ struct SessionHealth {
   // Whether the client library renews this connection's token by itself (a password or
   // client-certificate sign-in), so an expired one is replaced on the next request.
   bool renewable = false;
+  // While connecting (a lazy connection connects with its first request that does work): the
+  // message for an error (ExplainConnectionError). Once connected, errors keep their own text.
+  std::function<std::string(const chargewire::client::Error&)> explain;
+  std::atomic<bool> connected{false};
+  std::string MessageOf(const chargewire::client::Error& e) const { return explain && !connected ? explain(e) : e.detail(); }
 };
 // The SQLSTATE and message for an error that says the session is gone, or nothing.
 inline std::optional<std::pair<std::string, std::string>> SessionLoss(const chargewire::client::Error& e) {
@@ -105,7 +110,7 @@ template <class F> decltype(auto) ThrowChargewireErrors(F&& f, SessionHealth* he
       else if (e.IsCancelled()) state = "HY008";
       else state = "HY000";
     }
-    throw odbcabstraction::DriverException(e.detail(), state);
+    throw odbcabstraction::DriverException(health ? health->MessageOf(e) : e.detail(), state);
   }
 }
 struct Transaction {
@@ -167,7 +172,7 @@ public:
 //   sent while the connection closes can sign in.
 class ChargewireClient {
   std::unique_ptr<chargewire::client::Client> client_;
-  std::shared_ptr<SessionHealth> health_ = std::make_shared<SessionHealth>();
+  std::shared_ptr<SessionHealth> health_;
   std::atomic<bool> closing_ = false;
   // Lazy connect to a stopped server (Chargewire spec §11.2): nothing signed in or created yet;
   // the first request that does work does both.
@@ -218,16 +223,23 @@ public:
     RunFirstWork();
     struct Started {  // once the session exists, the connection is no longer waiting
       ChargewireClient& c;
-      ~Started() { if (c.waiting_ && c.session_ && !c.session_->id().empty()) c.waiting_ = false; }
+      ~Started() {
+        if (c.waiting_ && c.session_ && !c.session_->id().empty()) {
+          c.waiting_ = false;
+          c.health_->connected = true;
+        }
+      }
     } started{*this};
     return Call(std::forward<F>(f));
   }
   // `renewable`: the library renews this sign-in's token by itself (SessionHealth::renewable).
+  // `health`: the connection's, when it began before the client did (its sign-in).
   explicit ChargewireClient(std::unique_ptr<chargewire::client::Client> client, const boost::json::object& options,
-                            bool renewable = false)
-    : client_(std::move(client)),
+                            bool renewable = false, std::shared_ptr<SessionHealth> health = std::make_shared<SessionHealth>())
+    : client_(std::move(client)), health_(std::move(health)),
       session_(Call([&] { health_->renewable = renewable; return client_->CreateSession(options); })) {
     waiting_ = session_->id().empty();  // the client library held the sign-in and session back
+    health_->connected = !waiting_;
     const auto* requested = options.if_contains("read_only");
     read_only_ = requested && requested->is_bool() && requested->as_bool();
   }

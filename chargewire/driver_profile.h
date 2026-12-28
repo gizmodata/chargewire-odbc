@@ -17,6 +17,8 @@ struct DriverProfile {
   // connection string). Null means default_port for every host. A wrapper sets it to give
   // some hosts another default; an explicit port always wins.
   int (*default_port_for_host)(const std::string& host) = nullptr;
+  // The URI scheme messages tell people to use.
+  const char* uri_scheme = "chargewire";
 };
 const DriverProfile& GetDriverProfile();
 // The port used when no port is given for host: profile.default_port_for_host(host) when the

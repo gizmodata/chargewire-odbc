@@ -1,12 +1,16 @@
 # Regression coverage
 
 Baseline: GizmoSQL ODBC 1.1.3, commit `99d236a`, with 174 GoogleTest cases.
-The generic Chargewire binary has 251 cases: the original assertions, equivalent native
+The generic Chargewire binary has 282 cases: the original assertions, equivalent native
 TCP/TLS option tests, connection-option/string, URI and DSN-editor regressions, parameter-array
 regressions (column-wise/row-wise addresses, bind offsets, refusals, conversions), session-loss
 error mapping, the pre-rename protocol fallback, and five ResumeTimeout cases against a stub
 server that answers `server_resuming` (retries then success, the deadline's `HYT01`, `0` for one
-attempt, invalid values, a sign-in held 25 s under a 5 s login timeout).
+attempt, invalid values, a sign-in held 25 s under a 5 s login timeout), and 25 cases of
+connections that fail (nothing listening, unknown host, a server that never answers over HTTP and
+TLS, encryption that does not match either way, another web server, untrusted/expired/not yet
+valid/wrong-name certificates, unusable certificate files, a missing password), of options and URI
+parameters that are not known, and of what the login timeout must not cut short.
 Product wrappers compile these same sources and can add profile tests.
 
 Read-only coverage includes creation and lazy confirmation, one-way access-mode changes,
@@ -17,7 +21,7 @@ absence of server support is a failure, not a skip.
 
 Inherited live coverage: 15 C metadata/parameter/key cases, 9 C transaction cases and
 6 pyodbc cases. C fixtures fail if any case is skipped. Additional native Chargewire coverage
-has 24 cases: branding/version, Unicode values and metadata, untyped/binary/NULL parameters,
+has 29 cases: branding/version, Unicode values and metadata, untyped/binary/NULL parameters,
 errors/recovery, prepared reuse across commit/rollback, large streams/early close, update
 counts and key metadata, access tokens, cancellation, timeouts, JSON query tags, URI
 connections, DSN lookup and credential redaction, certificate sign-in and certificate rejection,

@@ -11,6 +11,7 @@
 #include <odbcabstraction/utils.h>
 
 #include "chargewire_client.h"
+#include "connection_failures.h"
 #include "driver_profile.h"
 
 
@@ -75,6 +76,7 @@ const std::string ChargewireConnection::PING_FRAME_TIMEOUT_MS = "PingFrameTimeou
 const std::string ChargewireConnection::MAX_PINGS_WITHOUT_DATA = "MaxPingsWithoutData";
 const std::string ChargewireConnection::DEFAULT_CATALOG = "defaultCatalog";
 const std::string ChargewireConnection::RESUME_TIMEOUT = "ResumeTimeout";
+const std::string ChargewireConnection::LOGIN_TIMEOUT_SECONDS = "LoginTimeout";
 const std::string ChargewireConnection::READ_ONLY = "ReadOnly";
 
 const std::vector<std::string> ChargewireConnection::ALL_KEYS = {
@@ -110,6 +112,7 @@ const std::set<std::string, odbcabstraction::CaseInsensitiveComparator> BUILT_IN
     ChargewireConnection::MAX_PINGS_WITHOUT_DATA,
     ChargewireConnection::DEFAULT_CATALOG,
     ChargewireConnection::RESUME_TIMEOUT,
+    ChargewireConnection::LOGIN_TIMEOUT_SECONDS,
     ChargewireConnection::READ_ONLY
 };
 
@@ -136,6 +139,21 @@ std::string QuoteIdentifier(const std::string& s) {
   return result + "\"";
 }
 }
+namespace {
+// A property that is a whole number of seconds up to a day; `zero` says what 0 means.
+unsigned long Seconds(const Connection::ConnPropertyMap& p, const std::string& name, const std::string& fallback, const char* zero) {
+  const auto value = Property(p, name, fallback);
+  constexpr unsigned long kMost = 86400;
+  unsigned long seconds = 0;
+  bool valid = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+  if (valid) {
+    try { seconds = std::stoul(value); } catch (...) { valid = false; }
+  }
+  if (!valid || seconds > kMost)
+    throw DriverException(name + " must be a whole number of seconds from 0 (" + zero + ") to 86400: " + value, "HY024");
+  return seconds;
+}
+}
 int DefaultPortForHost(const DriverProfile& profile, const std::string& host) {
   return profile.default_port_for_host ? profile.default_port_for_host(host) : profile.default_port;
 }
@@ -160,24 +178,26 @@ chargewire::client::ConnectOptions ChargewireConnection::BuildConnectOptions(con
   o.user_agent = profile.user_agent;
   // ResumeTimeout: how long a request the server answers server_resuming (a stopped server
   // starting again) is sent again, in whole seconds; 0 turns the retry off.
-  const auto resume = Property(p, RESUME_TIMEOUT, "600");
-  constexpr unsigned long kMaxResumeTimeout = 86400;
-  unsigned long seconds = 0;
-  used = 0;
-  bool valid = !resume.empty() && resume.find_first_not_of("0123456789") == std::string::npos;
-  if (valid) {
-    try { seconds = std::stoul(resume, &used); } catch (...) { valid = false; }
-  }
-  if (!valid || used != resume.size() || seconds > kMaxResumeTimeout)
-    throw DriverException("ResumeTimeout must be a whole number of seconds from 0 (no retry) to 86400: " + resume, "HY024");
-  o.resume_timeout = std::chrono::seconds(seconds);
+  o.resume_timeout = std::chrono::seconds(Seconds(p, RESUME_TIMEOUT, "600", "no retry"));
   // A server that is stopped (its stand-in's discovery says so, spec §11.2) is not signed in
   // to at connect: the first statement, metadata call or transaction does it, and starts the
   // server. A pool opening or checking connections starts nothing.
   o.connect_lazily_when_stopped = true;
   return o;
 }
+uint32_t ChargewireConnection::LoginTimeoutSeconds(const ConnPropertyMap& properties) {
+  // The LoginTimeout property wins: some programs set the attribute on every connection (.NET
+  // to 15 s), and a person can only reach the connection string.
+  if (properties.find(LOGIN_TIMEOUT_SECONDS) != properties.end())
+    return static_cast<uint32_t>(Seconds(properties, LOGIN_TIMEOUT_SECONDS, "", "no limit"));
+  return boost::get<uint32_t>(*GetAttribute(LOGIN_TIMEOUT));
+}
 void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::string>& missing_attr) {
+  // First, so that a connection that fails names a misspelled option too.
+  for (const auto& [name, value] : raw) {
+    if (auto warning = UnknownOptionWarning(name))
+      diagnostics_.AddWarning(std::move(*warning), "01S00", odbcabstraction::ODBCErrorCodes_GENERAL_WARNING);
+  }
   const auto properties = NormalizeConnectionProperties(raw);
   try {
     if (properties.find(READ_ONLY) != properties.end()) {
@@ -187,14 +207,38 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
       read_only_ = *requested;
     }
     auto options = BuildConnectOptions(properties);
-    // SQL_ATTR_LOGIN_TIMEOUT bounds the TCP connection and TLS handshake only: a sign-in a
-    // resuming server holds (up to 25 s) is still answered, and ResumeTimeout bounds the retries.
-    if (auto timeout = GetAttribute(LOGIN_TIMEOUT); timeout && boost::get<uint32_t>(*timeout) > 0)
-      options.connect_timeout = std::chrono::seconds(boost::get<uint32_t>(*timeout));
-    auto client = std::make_unique<chargewire::client::Client>(options);
+    // The login timeout bounds reaching the server: connecting, the TLS handshake and its first
+    // answer. A sign-in may take at least 30 s, since a resuming server can hold one for 25 s;
+    // ResumeTimeout bounds the retries, and oauthTimeoutSeconds a person's browser sign-in.
+    if (const auto timeout = LoginTimeoutSeconds(properties); timeout > 0) {
+      options.connect_timeout = options.login_timeout = std::chrono::seconds(timeout);
+    } else {
+      options.connect_timeout = std::chrono::hours(24 * 365);  // the client library's 0 is no time at all
+    }
+    ConnectionTarget target;
+    target.host = options.host;
+    target.port = options.port;
+    target.tls = options.tls.enabled;
+    target.base_path = options.base_path;
+    if (!options.tls.skip_verify) target.trusted_certs = options.tls.root_certs_file;
+    target.client_certificate = options.tls.cert_file;
+    target.client_key = options.tls.key_file;
+    target.from_uri = properties.find("uri") != properties.end();
+    std::unique_ptr<chargewire::client::Client> client;
+    try {
+      client = std::make_unique<chargewire::client::Client>(options);
+    } catch (const chargewire::client::Error& e) {
+      if (auto problem = TlsFileProblem(target)) throw DriverException(*problem);
+      throw DriverException("Cannot set up TLS for " + target.Origin() + ": " + e.detail());
+    }
     const auto user = Property(properties, UID, Property(properties, USER_ID, Property(properties, USER)));
     const auto password = Property(properties, PWD, Property(properties, PASSWORD));
     const auto auth = boost::algorithm::to_lower_copy(Property(properties, AUTH_TYPE, "basic"));
+    target.auth_type = auth;
+    target.gave_user = !user.empty();
+    target.gave_password = !password.empty() || !Property(properties, TOKEN).empty();
+    auto health = std::make_shared<SessionHealth>();
+    health->explain = [target](const chargewire::client::Error& e) { return ExplainConnectionError(e, target); };
     // Whether the client library renews the token by itself: a password or certificate sign-in.
     bool renewable = false;
     ThrowChargewireErrors([&] {
@@ -216,12 +260,12 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
         const auto seconds = AsInt32(1, properties, "oauthTimeoutSeconds").value_or(300);
         client->SignInWithBrowser([&](const std::string& url) { OpenBrowser(url, Property(properties, "oauthBrowser")); }, std::chrono::seconds(seconds));
       } else throw DriverException("Unsupported authType: " + auth, "HY024");
-    });
+    }, health.get());
     boost::json::object session_options;
     if (read_only_) session_options["read_only"] = true;
     if (!Property(properties, DEFAULT_CATALOG).empty()) session_options["catalog"] = Property(properties, DEFAULT_CATALOG);
     if (!Property(properties, "defaultSchema").empty()) session_options["schema"] = Property(properties, "defaultSchema");
-    sql_client_ = std::make_unique<ChargewireClient>(std::move(client), session_options, renewable);
+    sql_client_ = std::make_unique<ChargewireClient>(std::move(client), session_options, renewable, health);
     closed_ = false;
     transaction_ = Transaction("");
     info_.SetProperty(SQL_USER_NAME, user);
@@ -241,6 +285,8 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     // lazily to a stopped server, just before the first request that does work (setting them
     // now would sign in and start the server).
     if (sql_client_->waiting_for_work()) {
+      target.answered = true;
+      health->explain = [target](const chargewire::client::Error& e) { return ExplainConnectionError(e, target); };
       sql_client_->BeforeFirstWork([this, properties] { InitializeSession(*sql_client_, properties, call_options_); });
     } else {
       InitializeSession(*sql_client_, properties, call_options_);
@@ -350,7 +396,7 @@ const CallOptions &
 ChargewireConnection::PopulateCallOptions(const ConnPropertyMap &props) {
   // Set CONNECTION_TIMEOUT attribute or LOGIN_TIMEOUT depending on if this
   // is the first request.
-  const boost::optional<Connection::Attribute> &connection_timeout = closed_ ?
+  const boost::optional<Connection::Attribute> connection_timeout = closed_ ?
       GetAttribute(LOGIN_TIMEOUT) : GetAttribute(CONNECTION_TIMEOUT);
   if (connection_timeout && boost::get<uint32_t>(*connection_timeout) > 0) {
     call_options_.timeout =
@@ -358,18 +404,8 @@ ChargewireConnection::PopulateCallOptions(const ConnPropertyMap &props) {
   }
 
   for (auto prop : props) {
-    if (BUILT_IN_PROPERTIES.count(prop.first) != 0) {
-      continue;
-    }
-
-    if (prop.first.find(' ') != std::string::npos) {
-      // Connection properties containing spaces will crash gRPC, but some tools
-      // such as the OLE DB to ODBC bridge generate unused properties containing spaces.
-      diagnostics_.AddWarning(
-          std::string("Ignoring connection option " + prop.first) +
-              ". Server-specific options must be valid HTTP header names and " +
-              "cannot contain spaces.",
-          "01000", odbcabstraction::ODBCErrorCodes_GENERAL_WARNING);
+    // Not a header name: with a space (Connect warns about options that are not known).
+    if (BUILT_IN_PROPERTIES.count(prop.first) != 0 || prop.first.find(' ') != std::string::npos) {
       continue;
     }
 
@@ -519,7 +555,7 @@ ChargewireConnection::ChargewireConnection(OdbcVersion odbc_version, const std::
       odbc_version_(odbc_version), info_(call_options_, sql_client_, driver_version),
       closed_(true) {
   attribute_[CONNECTION_DEAD] = static_cast<uint32_t>(SQL_TRUE);
-  attribute_[LOGIN_TIMEOUT] = static_cast<uint32_t>(0);
+  attribute_[LOGIN_TIMEOUT] = static_cast<uint32_t>(30);  // unless the application sets it
   attribute_[CONNECTION_TIMEOUT] = static_cast<uint32_t>(0);
   attribute_[CURRENT_CATALOG] = "";
 }

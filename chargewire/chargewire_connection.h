@@ -35,6 +35,8 @@ private:
   Transaction transaction_{""};  // empty = no active txn
 
   void PopulateMetadataSettings(const Connection::ConnPropertyMap &connPropertyMap);
+  // How long connecting waits for the server, in seconds; 0 waits without end.
+  uint32_t LoginTimeoutSeconds(const ConnPropertyMap &properties);
 
 public:
   static const std::vector<std::string> ALL_KEYS;
@@ -65,6 +67,7 @@ public:
   static const std::string MAX_PINGS_WITHOUT_DATA;
   static const std::string DEFAULT_CATALOG;
   static const std::string RESUME_TIMEOUT;
+  static const std::string LOGIN_TIMEOUT_SECONDS;
   static const std::string READ_ONLY;
 
   explicit ChargewireConnection(odbcabstraction::OdbcVersion odbc_version, const std::string &driver_version = "0.9.0.0");

@@ -67,6 +67,25 @@ class ChargewireTests(unittest.TestCase):
         with self.assertRaises(pyodbc.Error):
             connect('defaultCatalog=no_such_catalog;')
 
+    def test_unknown_option_still_connects(self):
+        # The driver warns (SQL_SUCCESS_WITH_INFO, 01S00); pyodbc connects as ever.
+        with connect('defaultCatalogue=x;') as c:
+            self.assertEqual(c.execute('SELECT 42').fetchval(), 42)
+
+    def test_missing_password_is_said_to_be_missing(self):
+        with self.assertRaises(pyodbc.Error) as error:
+            pyodbc.connect(BASE + 'uid=hardcharger_user;', timeout=5)
+        self.assertEqual(error.exception.args[0], '28000')
+        self.assertIn('no password was given (set pwd)', str(error.exception))
+
+    def test_encryption_that_does_not_match(self):
+        other = BASE.replace(f'useEncryption={TLS}', 'useEncryption=' + ('false' if TLS == 'true' else 'true'))
+        with self.assertRaises(pyodbc.Error) as error:
+            pyodbc.connect(other + AUTH, timeout=5)
+        self.assertEqual(error.exception.args[0], '08S01')
+        self.assertIn(f'{"http" if TLS == "true" else "https"}://{HOST}:{PORT}', str(error.exception))
+        self.assertIn('set useEncryption=' + TLS, str(error.exception))
+
     def test_sql_errors_and_recovery(self):
         with connect() as c:
             with self.assertRaises(pyodbc.Error):

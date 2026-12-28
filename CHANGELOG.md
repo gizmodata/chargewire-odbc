@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+Needs the Chargewire C++ SDK release with `ConnectOptions::login_timeout` and `Error::failure()`.
+
+### Added
+
+- `LoginTimeout` (seconds, default 30, `0` for no limit): how long connecting waits for a server
+  that can't be reached or never answers. It wins over `SQL_ATTR_LOGIN_TIMEOUT`.
+- A connection option the driver doesn't know is reported: the connection succeeds with
+  `SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`, naming the option and the nearest known one, never
+  its value. Keywords that driver managers, Excel and OLE DB add for themselves are not reported.
+
+### Changed
+
+- The login timeout covers a server that takes the connection and never answers, which was waited
+  for without end, and is no longer doubled (a 3 s login timeout took 6 s). Unset, it is 30 s
+  (it was 10 s, taken twice), and `SQLGetConnectAttr(SQL_ATTR_LOGIN_TIMEOUT)` reports 30. An
+  application that sets it to `0` waits without a limit, as ODBC says; it got the default before.
+- An unknown option with a space in its name warns with SQLSTATE `01S00` instead of `01000`, and the
+  ones OLE DB adds (`Persist Security Info` and others) no longer warn.
+
+### Fixed
+
+- Errors while connecting say what is wrong, with which server (`https://host:port`), and which
+  option to change: a server without TLS or one that needs it, an untrusted, expired, not yet
+  valid or wrong-name certificate, a certificate file that is missing or not PEM, a password that was
+  not given, a host that is not found, and another web server on the port (which was "the sign-in
+  answer has no access_token", or its HTML page). SQLSTATEs are as before.
+- An unknown parameter in a connection URI is named, with what to write instead: a connection option
+  goes after the URI, and `tls` is the only parameter.
+- An answer with no body that closes the connection no longer crashes the driver.
+- macOS builds compile against the headers of the OpenSSL they link (openssl@3), not those of
+  Homebrew's default OpenSSL 4 next to unixODBC's.
+
 ## [2.5.1] - 2026-11-19
 
 Built on Chargewire C++ SDK 2.5.0.
