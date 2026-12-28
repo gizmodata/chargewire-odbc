@@ -12,6 +12,7 @@
 #include <sql.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -72,6 +73,18 @@ Failed ConnectError(const Properties& properties) {
   return {};
 }
 
+// For one test, the least time a sign-in or a new session is given.
+class ShortSignInWait {
+ public:
+  explicit ShortSignInWait(std::chrono::milliseconds wait) : before_(ChargewireConnection::min_sign_in_wait) {
+    ChargewireConnection::min_sign_in_wait = wait;
+  }
+  ~ShortSignInWait() { ChargewireConnection::min_sign_in_wait = before_; }
+
+ private:
+  std::chrono::milliseconds before_;
+};
+
 std::string Http(uint16_t port) { return "http://127.0.0.1:" + std::to_string(port); }
 std::string Https(uint16_t port) { return "https://127.0.0.1:" + std::to_string(port); }
 
@@ -101,7 +114,8 @@ TEST(ConnectionFailures, AServerThatNeverAnswersIsGivenUpAfterTheLoginTimeout) {
     EXPECT_EQ(failed.state, "08S01");
     EXPECT_TRUE(failed.Has("Timed out")) << failed;
     EXPECT_TRUE(failed.Has(tls ? Https(silent.port()) : Http(silent.port()))) << failed;
-    EXPECT_TRUE(failed.Has(tls ? "set useEncryption=false (the password is then sent unencrypted)" : "set useEncryption=true")) << failed;
+    EXPECT_TRUE(failed.Has(tls ? "and that it uses TLS there" : "did not answer an unencrypted request. If it uses TLS, set useEncryption=true")) << failed;
+    EXPECT_FALSE(failed.Has("useEncryption=false")) << failed;  // nothing says TLS is what is wrong
     EXPECT_TRUE(failed.Has("LoginTimeout")) << failed;
   }
 }
@@ -144,6 +158,14 @@ TEST(ConnectionFailures, LoginTimeoutIsWholeSeconds) {
     EXPECT_EQ(failed.state, "HY024") << bad;
     EXPECT_TRUE(failed.Has("LoginTimeout must be a whole number of seconds")) << failed;
   }
+  EXPECT_FALSE(ConnectError({{"LoginTimeout", "s3cret"}}).Has("s3cret"));
+  EXPECT_FALSE(ConnectError({{"ResumeTimeout", "s3cret"}}).Has("s3cret"));
+  EXPECT_FALSE(ConnectError({{"authType", "s3cret"}}).Has("s3cret"));
+  for (const auto* port : {"s3cret", "0", "65536", "80x", ""}) {
+    const auto failed = ConnectError({{"port", port}});
+    EXPECT_EQ(failed.state, "HY024");
+    EXPECT_EQ(failed.message, "Invalid port: it must be a number from 1 to 65535");
+  }
 }
 
 TEST(ConnectionFailures, TheLoginTimeoutDoesNotCutAResumingServerShort) {
@@ -171,6 +193,8 @@ TEST(ConnectionFailures, TheLoginTimeoutDoesNotCutAStatementShort) {
   });
   ChargewireConnection connection(odbcabstraction::V_3);
   std::vector<std::string> missing;
+  // The statement takes longer than every limit there is while connecting.
+  const ShortSignInWait wait(1s);
   connection.Connect(stub.Properties({{"LoginTimeout", "1"}}), missing);
   auto statement = connection.CreateStatement();
   EXPECT_NO_THROW(statement->Prepare("SELECT 1"));
@@ -207,6 +231,7 @@ TEST(ConnectionFailures, TlsToAServerWithoutIt) {
   ScriptedListener closes("");
   const auto closed = ConnectError(To(closes.port(), true));
   EXPECT_TRUE(closed.Has("closed the connection during the TLS handshake")) << closed;
+  EXPECT_FALSE(closed.Has("useEncryption=false")) << closed;
 }
 
 TEST(ConnectionFailures, NoTlsToAServerWithIt) {
@@ -216,7 +241,7 @@ TEST(ConnectionFailures, NoTlsToAServerWithIt) {
     ScriptedListener server(answer);
     const auto failed = ConnectError(To(server.port(), false));
     EXPECT_TRUE(failed.Has(Http(server.port()))) << failed;
-    EXPECT_TRUE(failed.Has("uses TLS, set useEncryption=true")) << failed;
+    EXPECT_TRUE(failed.Has("TLS, set useEncryption=true")) << failed;
     EXPECT_FALSE(failed.Has("<html>")) << failed;
   }
   ScriptedListener closes("");
@@ -244,6 +269,7 @@ TEST(ConnectionFailures, AnotherWebServer) {
 TEST(ConnectionFailures, CertificatesThatDoNotVerifyAreToldApart) {
   const TestFolder folder;
   const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  const auto middle = MakeCertificate("DNS:middle", -10, 10, &ca, true, "Middle CA");
   const std::string roots = folder.Write("ca.pem", ca.certificate);
   struct Case {
     chargewire_test_stub::TestCertificate server;
@@ -252,10 +278,16 @@ TEST(ConnectionFailures, CertificatesThatDoNotVerifyAreToldApart) {
   };
   const Case cases[] = {
       {MakeCertificate("IP:127.0.0.1", -1, 1), "", "is not trusted. If the server uses a private CA or a self-signed certificate, set trustedCerts to"},
-      {MakeCertificate("IP:127.0.0.1", -1, 1), roots, "is not trusted: trustedCerts (" + roots + ") does not have the CA certificate that signed it"},
+      {MakeCertificate("IP:127.0.0.1", -1, 1), roots, "is not trusted: trustedCerts (" + roots + ") does not have the CA certificate that signed it. If you trust this server, set "
+       "trustedCerts to a PEM file with the CA certificate that signed it and every CA certificate above that one, up to the root"},
       {MakeCertificate("IP:127.0.0.1", -3, -2, &ca), roots, "has expired. Renew it on the server."},
       {MakeCertificate("IP:127.0.0.1", 2, 3, &ca), roots, "is not valid yet. Check the clocks"},
-      {MakeCertificate("DNS:db.example.com", -1, 1, &ca), roots, "is not for 127.0.0.1. Set host to a name the certificate is for."},
+      {MakeCertificate("DNS:db.example.com", -1, 1, &ca), roots, "is not for 127.0.0.1. Set host to a name the certificate is for, or have the certificate issued again with this one among "
+       "its subject alternative names. [it is for db.example.com]"},
+      {MakeCertificate("", -1, 1, &ca, false, "127.0.0.1"), roots,
+       "names 127.0.0.1 only as its Common Name, which does not count for an IP address. Have it issued again with this address"},
+      {MakeCertificate("IP:127.0.0.1", -1, 1, &middle), folder.Write("middle.pem", middle.certificate),
+       "has a certificate of its chain, but not the CA certificate that signed that one. Add the missing CA certificates to the file"},
   };
   for (const auto& c : cases) {
     ScriptedListener server(HttpAnswer("200 OK", ""), c.server);
@@ -264,6 +296,31 @@ TEST(ConnectionFailures, CertificatesThatDoNotVerifyAreToldApart) {
     EXPECT_TRUE(failed.Has("TLS failure with " + Https(server.port()) + ": the server's certificate")) << failed;
     EXPECT_TRUE(failed.Has(c.says)) << failed;
     EXPECT_FALSE(failed.Has("disableCertificateVerification")) << failed;
+  }
+  // Following the advice for a chain that is not whole works: the server is reached.
+  ScriptedListener server(HttpAnswer("200 OK", ""), MakeCertificate("IP:127.0.0.1", -1, 1, &middle));
+  const auto whole = folder.Write("whole.pem", middle.certificate + ca.certificate);
+  EXPECT_TRUE(ConnectError(To(server.port(), true, {{"trustedCerts", whole}})).Has("answered, but not as a Chargewire server"));
+}
+
+TEST(ConnectionFailures, AClientCertificateIsAskedFor) {
+  const TestFolder folder;
+  const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  const auto alien = MakeCertificate("DNS:alien", -10, 10, nullptr, true, "Another CA");
+  const auto server = MakeCertificate("IP:127.0.0.1", -1, 1, &ca);
+  const auto wrong = MakeCertificate("DNS:joe", -1, 1, &alien);
+  for (const bool tls12 : {false, true}) {
+    ScriptedListener listener(HttpAnswer("200 OK", ""), server, chargewire_test_stub::ClientCheck{ca.certificate, tls12});
+    const Properties roots = {{"trustedCerts", folder.Write("ca.pem", ca.certificate)}};
+    const auto none = ConnectError(To(listener.port(), true, roots));
+    EXPECT_EQ(none.state, "08S01") << none;
+    EXPECT_TRUE(none.Has("TLS failure with " + Https(listener.port()) + ": the server requires a client certificate, and none was sent. "
+                         "Set clientCertificate and clientKey")) << none;
+    auto with = roots;
+    with["clientCertificate"] = folder.Write("wrong.pem", wrong.certificate);
+    with["clientKey"] = folder.Write("wrong.key", wrong.key);
+    const auto refused = ConnectError(To(listener.port(), true, with));
+    EXPECT_TRUE(refused.Has("the server refused the client certificate (clientCertificate)")) << refused;
   }
 }
 
@@ -287,6 +344,117 @@ TEST(ConnectionFailures, CertificateFilesThatCannotBeUsed) {
   check({{"clientKey", good}}, "clientKey is set but clientCertificate is not.");
   check({{"clientCertificate", good}, {"clientKey", certificate.key}}, "clientKey must be the path of a PEM file");
   check({{"clientCertificate", good}, {"clientKey", good}}, "the clientKey file " + good + " is not a PEM file with a private key.");
+  // The name of a file is UTF-8, on Windows too.
+  const std::string named = folder.Write("zertifikat-\xC3\xBC\xE8\xA8\xBC.pem", "hello");
+  check({{"trustedCerts", named}}, "the trustedCerts file " + named + " is not a PEM file with certificates.");
+}
+
+TEST(ConnectionFailures, AFileNamedInUtf8Works) {
+  const TestFolder folder;
+  const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  // Whatever its name: this one looks like the text of a PEM file, too.
+  for (const std::string name : {"zertifikat-\xC3\xBC\xE8\xA8\xBC.pem", "-----MIIEvQIBADANBg", "with space.crt"}) {
+    ScriptedListener server(HttpAnswer("200 OK", ""), MakeCertificate("IP:127.0.0.1", -1, 1, &ca));
+    const auto failed = ConnectError(To(server.port(), true, {{"trustedCerts", folder.Write(name, ca.certificate)}}));
+    EXPECT_TRUE(failed.Has("answered, but not as a Chargewire server does")) << failed;
+  }
+}
+
+TEST(ConnectionFailures, KeyTextGivenAsAPathIsNotRepeated) {
+  const TestFolder folder;
+  const auto certificate = MakeCertificate("DNS:x", -1, 1);
+  const std::string good = folder.Write("cert.pem", certificate.certificate);
+  // The key's text as people paste it: whole, without its header, on one line, a part of it.
+  std::string body = certificate.key.substr(certificate.key.find('\n') + 1);
+  body = body.substr(0, body.find("-----"));
+  std::string line = body;
+  std::erase(line, '\n');
+  for (const auto& text : {certificate.key, body, line, line.substr(0, 40), "/" + line, "/ab/" + line, line.substr(20) + "==",
+                           "-----BEGIN PRIVATE KEY-----" + line, std::string("MIIEvQIBADANBgkqhkiG9w0"),
+                           std::string("https://joe:s3cret@h/ca.pem")}) {
+    for (const auto& extra : {Properties{{"trustedCerts", text}}, Properties{{"clientCertificate", good}, {"clientKey", text}},
+                              Properties{{"clientCertificate", text}, {"clientKey", good}}}) {
+      const auto failed = ConnectError(To(31337, true, extra));
+      EXPECT_EQ(failed.state, "HY000") << failed;
+      EXPECT_TRUE(failed.Has("the path of a PEM file, not the text of one")) << failed;
+      EXPECT_FALSE(failed.Has(line.substr(24, 12))) << failed;
+      EXPECT_FALSE(failed.Has("MIIE")) << failed;
+      EXPECT_FALSE(failed.Has(line.substr(0, 20))) << failed;
+    }
+  }
+}
+
+TEST(ConnectionFailures, AHostThatIsNotOneIsNotRepeated) {
+  for (const auto* host : {"joe:s3cret@127.0.0.1", "https://joe:s3cret@db.example.invalid", "joe:s3cret", "db.invalid/s3cret",
+                           "db.invalid?password=s3cret", "s3cret@db.invalid", "db.invalid#s3cret", "db.invalid s3cret"}) {
+    const auto failed = ConnectError(To(31337, false, {{"host", host}}));
+    EXPECT_EQ(failed.state, "08S01") << failed;
+    EXPECT_TRUE(failed.Has("host is not a host name. It takes only the name or address of the server")) << failed;
+    EXPECT_FALSE(failed.Has("invalid")) << failed;
+  }
+  // Also in the messages before anything is connected.
+  EXPECT_FALSE(ConnectError(To(31337, true, {{"host", "joe:s3cret@h"}, {"trustedCerts", "/no/such.pem"}})).Has("s3cret"));
+  // An address is one, with its colons.
+  EXPECT_TRUE(ConnectError(To(ClosedPort(), false, {{"host", "::1"}})).Has("http://[::1]:"));
+}
+
+TEST(ConnectionFailures, AUriWithACredentialInItIsNotRepeated) {
+  for (const auto* uri : {"chargewire://s3cret/more@db.invalid", "chargewire://joe:s3cret/x@db.invalid", "chargewire://joe:s3cret#x@db.invalid",
+                          "chargewire://joe:s3cret?x@db.invalid", "chargewire://joe:s3cret@db.invalid", "joe:s3cret@db.invalid",
+                          "chargewire://joe:s3cret:x@db.invalid", "chargewire://s3cret%40db.invalid", "//joe:s3cret@db.invalid",
+                          "chargewire://db.invalid?password=s3cret", "chargewire://db.invalid?token=s3cret&tls=false",
+                          "chargewire://db.invalid?s3cret=1", "chargewire://db.invalid?tls=s3cret", "chargewire://db.invalid:s3cret"}) {
+    const auto failed = ConnectError({{"uri", uri}, {"uid", "joe"}, {"pwd", "s3cret-pw"}, {"LoginTimeout", "20"}});  // checks for s3cret
+    EXPECT_FALSE(failed.message.empty()) << uri;
+  }
+}
+
+TEST(ConnectionFailures, WhatAServerRepeatsOfASecretIsNotShown) {
+  StubServer echoes([](const std::string& method, const std::string& path, int) -> Answer {
+    if (path != kToken) return Serving(method, path);
+    return {401, "application/problem+json", R"({"status":401,"code":"invalid_credentials","detail":"no user joe with s3cret-pw"})", {}};
+  });
+  EXPECT_TRUE(ConnectError(echoes.Properties({{"pwd", "s3cret-pw"}})).Has("no user joe with ***"));
+}
+
+TEST(ConnectionFailures, AFirstConnectionTheNetworkDropsIsMadeAgain) {
+  StubServer stub([](const std::string& method, const std::string& path, int) { return Serving(method, path); });
+  stub.DropConnections(1);
+  ChargewireConnection connection(odbcabstraction::V_3);
+  std::vector<std::string> missing;
+  EXPECT_NO_THROW(connection.Connect(stub.Properties({{"LoginTimeout", "20"}}), missing));
+  connection.Close();
+}
+
+TEST(ConnectionFailures, EncryptionIsNotBlamedOnceTheServerAnswered) {
+  const ShortSignInWait wait(1s);
+  for (const bool drops : {false, true}) {
+    for (const std::string& failing : {std::string(kToken), std::string(kSessions)}) {
+      std::atomic<bool> stop = false;
+      StubServer stub([&](const std::string& method, const std::string& path, int) {
+        Answer answer = Serving(method, path);
+        if (path != failing) return answer;
+        while (!drops && !stop) std::this_thread::sleep_for(10ms);
+        answer.drop = true;
+        return answer;
+      });
+      const auto failed = ConnectError(stub.Properties({{"LoginTimeout", "1"}}));
+      stop = true;
+      EXPECT_EQ(failed.state, "08S01") << failed;
+      EXPECT_FALSE(failed.Has("useEncryption")) << failed;
+      EXPECT_TRUE(failed.Has(drops ? "broke before the end of the server's answer" : "the server is there, but did not finish an answer in time")) << failed;
+      EXPECT_EQ(failed.Has("LoginTimeout"), !drops) << failed;
+      EXPECT_LE(stub.Count("POST", failing), drops ? 2 : 1) << "a request that timed out was sent again";
+    }
+  }
+}
+
+TEST(ConnectionFailures, AServerThatKeepsResumingNamesTheOption) {
+  StubServer stub([](const std::string& method, const std::string& path, int) { return method == "POST" ? Resuming("1") : Serving(method, path); });
+  const auto failed = ConnectError(stub.Properties({{"ResumeTimeout", "0"}}));
+  EXPECT_EQ(failed.state, "HYT01");
+  EXPECT_EQ(failed.message.find("the server is resuming"), 0u) << failed;
+  EXPECT_TRUE(failed.Has("ResumeTimeout sets how many seconds")) << failed;
 }
 
 TEST(ConnectionFailures, AMissingPasswordIsSaidToBeMissing) {
@@ -304,6 +472,20 @@ TEST(ConnectionFailures, AMissingPasswordIsSaidToBeMissing) {
   EXPECT_TRUE(no_password.Has("no password was given (set pwd)")) << no_password;
   properties.erase("uid");
   EXPECT_TRUE(ConnectError(properties).Has("no user name or password was given (set uid and pwd)"));
+  // A token needs neither, and one with a line break in it is not whole.
+  StubServer no_token([](const std::string& method, const std::string& path, int) -> Answer {
+    if (path != kSessions) return Serving(method, path);
+    return {401, "application/problem+json", R"({"status":401,"code":"unauthorized","detail":"bad token"})", {}};
+  });
+  auto with_token = no_token.Properties({{"token", "s3cret"}});
+  with_token.erase("uid");
+  with_token.erase("pwd");
+  const auto refused = ConnectError(with_token);
+  EXPECT_EQ(refused.message.find("bad token (server http://127.0.0.1:"), 0u) << refused;
+  EXPECT_FALSE(refused.Has("was given")) << refused;
+  with_token["token"] = "s3cret\nmore";
+  const auto broken = ConnectError(with_token);
+  EXPECT_TRUE(broken.Has("The password or token has a line break in it")) << broken;
 }
 
 TEST(ConnectionFailures, AnEmptyPasswordAServerAcceptsStillConnects) {
@@ -367,16 +549,17 @@ TEST(UnknownOptions, AreWarnedAboutWithTheNearestKnownOne) {
               std::string::npos) << warnings[0].second;
     EXPECT_EQ(warnings[0].second.find("s3cret"), std::string::npos) << warnings[0].second;
   }
-  const auto unlike = Warnings({{"zzzzqqqq", "1"}});
-  ASSERT_EQ(unlike.size(), 1u);
-  EXPECT_EQ(unlike[0].second.find("Did you mean"), std::string::npos) << unlike[0].second;
 }
 
 TEST(UnknownOptions, TheRestOfAnUnbracedPasswordIsNotShown) {
-  const auto warnings = Warnings({{"s3cret$rest", ""}});
-  ASSERT_EQ(warnings.size(), 1u);
+  // Not even when it looks like a name: pwd=ab;s3cretTwo=x.
+  const auto warnings = Warnings({{"s3cret$rest", ""}, {"s3cretTwo", "x"}, {"Hunter2", "x"}});
+  ASSERT_EQ(warnings.size(), 1u) << "one warning, once";
+  EXPECT_EQ(warnings[0].first, "01S00");
   EXPECT_EQ(warnings[0].second.find("s3cret"), std::string::npos) << warnings[0].second;
-  EXPECT_NE(warnings[0].second.find("must be in braces"), std::string::npos) << warnings[0].second;
+  EXPECT_EQ(warnings[0].second.find("Hunter2"), std::string::npos) << warnings[0].second;
+  EXPECT_NE(warnings[0].second.find("An unknown connection option was ignored."), std::string::npos) << warnings[0].second;
+  EXPECT_NE(warnings[0].second.find("contains ; or other special characters in braces, as in pwd={value}"), std::string::npos) << warnings[0].second;
 }
 
 TEST(UnknownOptions, WhatDriverManagersAndToolsAddIsNotWarnedAbout) {
@@ -416,9 +599,10 @@ std::string UriError(const std::string& uri) {
   return "";
 }
 
-TEST(UriParameters, AMisspelledOneIsNamedWithTheOneThereIs) {
+TEST(UriParameters, AnUnknownOneIsToldTheOneThereIs) {
   const auto message = UriError("chargewire://h?tsl=false");
-  EXPECT_NE(message.find("the parameter tsl is not known. The only one is tls (tls=false for a server without TLS)"), std::string::npos) << message;
+  EXPECT_NE(message.find("it has a parameter that is not known. The only one is tls (tls=false for a server without TLS)"), std::string::npos) << message;
+  EXPECT_EQ(message.find("tsl"), std::string::npos) << message;
 }
 TEST(UriParameters, AConnectionOptionIsSentToItsPlace) {
   const auto message = UriError("chargewire://h?trustedCerts=/s3cret/ca.pem");
@@ -427,7 +611,7 @@ TEST(UriParameters, AConnectionOptionIsSentToItsPlace) {
 }
 TEST(UriParameters, HttpAndHttpsTakeNone) {
   const auto message = UriError("https://h?tls=false");
-  EXPECT_NE(message.find("the parameter tls is not known. https:// takes none"), std::string::npos) << message;
+  EXPECT_NE(message.find("tls is not one of its parameters. https:// takes none"), std::string::npos) << message;
 }
 TEST(UriParameters, ACredentialIsNotShown) {
   for (const auto* uri : {"chargewire://h?s3cret", "chargewire://joe:pw?s3cret=1@h", "chargewire://h?a%24s3cret=1"}) {

@@ -3,6 +3,8 @@
 
 #include "chargewire_connection.h"
 
+#include <odbcabstraction/platform.h>
+
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include <boost/algorithm/string.hpp>
+#include <boost/asio/ip/address.hpp>
 
 namespace driver::chargewire_odbc {
 namespace {
@@ -24,6 +27,8 @@ using chargewire::client::Failure;
 using Names = std::set<std::string, odbcabstraction::CaseInsensitiveComparator>;
 
 const char* const kUnencrypted = "useEncryption=false (the password is then sent unencrypted)";
+const char* const kAllCas = "a PEM file with the CA certificate that signed it and every CA certificate above that one, up to "
+                            "the root (for a self-signed certificate, the certificate itself)";
 
 // One line of printable text, of a sensible length: what a server sends ends up in a dialog.
 std::string OneLine(std::string text) {
@@ -40,13 +45,68 @@ std::string OneLine(std::string text) {
   return text;
 }
 
-// A path or name for a message. A key or certificate pasted in its place is not repeated.
+// Text that a person pasted from a PEM file, or a URL's worth of something else.
 bool IsPemText(const std::string& value) {
-  return value.find("-----BEGIN") != std::string::npos || value.find('\n') != std::string::npos;
+  return value.find("-----") != std::string::npos || value.find_first_of("\r\n") != std::string::npos;
 }
 
-std::string Technical(const Error& error) {
-  const auto words = OneLine(error.technical());
+// The driver's strings are UTF-8; on Windows a path made from a std::string would be read in the
+// system's code page instead.
+std::filesystem::path PathOf(const std::string& value) {
+  try {
+    return std::filesystem::path(std::u8string(value.begin(), value.end()));
+  } catch (const std::exception&) {
+    return std::filesystem::path(value);
+  }
+}
+
+// Whether a value given where a path belongs can be repeated: it exists, or it clearly looks like
+// a path. Not the text of a key, which has '/' in it too, nor a URL or anything with an '@'.
+bool ShowsPath(const std::string& value) {
+  std::error_code ec;
+  try {
+    if (std::filesystem::exists(PathOf(value), ec) && !ec) return true;
+  } catch (const std::exception&) {
+  }
+  if (IsPemText(value) || value.size() > 1024 || value.find("://") != std::string::npos ||
+      value.find_first_of("@+=;?#") != std::string::npos) {
+    return false;
+  }
+  size_t longest = 0;
+  size_t start = 0;
+  while (start <= value.size()) {
+    const size_t end = std::min(value.find_first_of("/\\", start), value.size());
+    // A name with no '.', '-', '_' or ' ' in it and this long is no name.
+    if (value.find_first_of(".-_ ", start) >= end) longest = std::max(longest, end - start);
+    start = end + 1;
+  }
+  if (longest > 32) return false;
+  const auto lower = boost::algorithm::to_lower_copy(value);
+  for (const auto* ending : {".pem", ".crt", ".cer", ".key", ".ca", ".der", ".p12", ".pfx"}) {
+    if (lower.ends_with(ending)) return true;
+  }
+  return value.starts_with('/') || value.starts_with("./") || value.starts_with("../") || value.starts_with("~/") ||
+         value.starts_with("\\\\") ||
+         (value.size() > 2 && std::isalpha(static_cast<unsigned char>(value[0])) && value[1] == ':' && (value[2] == '\\' || value[2] == '/'));
+}
+
+void Hide(std::string& text, const std::string& what, const char* instead) {
+  if (what.size() >= 4) boost::algorithm::replace_all(text, what, instead);
+}
+
+// What a server, the client library or OpenSSL says, without what the user gave as a secret or by
+// mistake in another option.
+std::string Clean(std::string text, const ConnectionTarget& target) {
+  for (const auto& secret : target.secrets) Hide(text, secret, "***");
+  if (!target.ShowsHost()) Hide(text, target.host, "(host)");
+  for (const auto& path : {target.trusted_certs, target.client_certificate, target.client_key}) {
+    if (!path.empty() && !ShowsPath(path)) Hide(text, path, "(path)");
+  }
+  return OneLine(std::move(text));
+}
+
+std::string Technical(const Error& error, const ConnectionTarget& target) {
+  const auto words = Clean(error.technical(), target);
   return words.empty() ? "" : " [" + words + "]";
 }
 
@@ -60,38 +120,40 @@ std::string CertificateFailure(const Error& error, const ConnectionTarget& targe
   switch (error.failure()) {
     case Failure::kCertificateExpired:
       return "TLS failure with " + target.Origin() + ": the server's certificate, or a CA certificate it relies on, "
-             "has expired. Renew it on the server." + Technical(error);
+             "has expired. Renew it on the server." + Technical(error, target);
     case Failure::kCertificateNotYetValid:
       return "TLS failure with " + target.Origin() + ": the server's certificate, or a CA certificate it relies on, "
-             "is not valid yet. Check the clocks of this computer and the server." + Technical(error);
+             "is not valid yet. Check the clocks of this computer and the server." + Technical(error, target);
     case Failure::kCertificateWrongName:
-      return start + "is not for " + OneLine(target.host) + ". Set host to a name the certificate is for." + Technical(error);
+      if (error.technical().starts_with("it is for ")) {
+        return start + "is not for " + OneLine(target.host) + ". Set host to a name the certificate is for, or have the "
+               "certificate issued again with this one among its subject alternative names." + Technical(error, target);
+      }
+      return start + "is not for " + OneLine(target.host) + ". Have it issued again with this name among its subject "
+             "alternative names." + Technical(error, target);
+    case Failure::kCertificateNameNotListed:
+      return start + "names " + OneLine(target.host) + " only as its Common Name, which does not count for an IP address. Have "
+             "it issued again with this address among its subject alternative names (IP:" + OneLine(target.host) + "), or set "
+             "host to a host name the certificate is for." + Technical(error, target);
+    case Failure::kCertificateChainIncomplete:
+      if (target.trusted_certs.empty()) {
+        return start + "is not trusted: a CA certificate above the one that signed it is missing. Set trustedCerts to " + kAllCas +
+               "." + Technical(error, target);
+      }
+      return start + "is not trusted: trustedCerts (" + OneLine(target.trusted_certs) + ") has a certificate of its chain, but "
+             "not the CA certificate that signed that one. Add the missing CA certificates to the file, up to the root (the "
+             "one signed by itself)." + Technical(error, target);
     case Failure::kCertificateUntrusted:
       if (target.trusted_certs.empty()) {
-        return start + "is not trusted. If the server uses a private CA or a self-signed certificate, set trustedCerts to "
-               "a PEM file with the CA certificate that signed it (for a self-signed certificate, the certificate itself)." +
-               Technical(error);
+        return start + "is not trusted. If the server uses a private CA or a self-signed certificate, set trustedCerts to " +
+               kAllCas + "." +
+               Technical(error, target);
       }
       return start + "is not trusted: trustedCerts (" + OneLine(target.trusted_certs) + ") does not have the CA certificate "
-             "that signed it. If you trust this server, set trustedCerts to a PEM file with that CA certificate (for a "
-             "self-signed certificate, the certificate itself)." + Technical(error);
+             "that signed it. If you trust this server, set trustedCerts to " + kAllCas + "." + Technical(error, target);
     default:
-      return start + "was refused." + Technical(error);
+      return start + "was refused." + Technical(error, target);
   }
-}
-
-// A TLS alert: the server refused this client, during the handshake or, with TLS 1.3, just after.
-std::optional<std::string> ClientCertificateFailure(const Error& error, const ConnectionTarget& target) {
-  const std::string& words = error.technical().empty() ? error.detail() : error.technical();
-  if (!target.tls || words.find("alert") == std::string::npos) return std::nullopt;
-  if (target.client_certificate.empty()) {
-    if (words.find("certificate required") == std::string::npos) return std::nullopt;
-    return "TLS failure with " + target.Origin() + ": the server requires a client certificate. Set clientCertificate and "
-           "clientKey to its PEM files." + Technical(error);
-  }
-  if (words.find("certificate") == std::string::npos && words.find("unknown ca") == std::string::npos) return std::nullopt;
-  return "TLS failure with " + target.Origin() + ": the server refused this connection's client certificate "
-         "(clientCertificate). Check that it is current and signed by a CA the server trusts." + Technical(error);
 }
 
 std::string AnotherServer(const Error& error, const ConnectionTarget& target) {
@@ -102,7 +164,14 @@ std::string AnotherServer(const Error& error, const ConnectionTarget& target) {
            "host and port.";
   }
   std::string message = target.Origin() + " answered, but not as a Chargewire server does (" + status + "). Check the host and port";
-  if (target.base_path != "/chargewire") message += ", and basePath (" + OneLine(target.base_path) + ")";
+  if (target.base_path != "/chargewire") {
+    // Shown when it is a plain path; a uri taken apart wrongly can leave a credential in it.
+    const bool plain = !target.host_in_doubt && target.base_path.size() <= 100 &&
+                       std::all_of(target.base_path.begin(), target.base_path.end(), [](unsigned char c) {
+                         return (c < 0x80 && std::isalnum(c)) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~';
+                       });
+    message += ", and basePath" + (plain ? " (" + target.base_path + ")" : std::string());
+  }
   message += ".";
   // What HTTPS servers say to plain HTTP: 400, or a redirect to their https:// address.
   if (!target.tls && (error.status() == 400 || (error.status() >= 300 && error.status() < 400))) {
@@ -112,39 +181,90 @@ std::string AnotherServer(const Error& error, const ConnectionTarget& target) {
 }
 
 std::string WithServer(const Error& error, const ConnectionTarget& target) {
-  std::string message = OneLine(error.detail());
-  if (message.empty()) message = error.code();
+  std::string message = Clean(error.detail(), target);
+  if (message.empty()) message = OneLine(error.code());
   if (message.find(target.Origin()) == std::string::npos) message += " (server " + target.Origin() + ")";
+  if (error.code() == "server_resuming") message += ". ResumeTimeout sets how many seconds the driver keeps trying.";
   return message;
+}
+
+std::string Explain(const Error& error, const ConnectionTarget& target);
+
+std::string NotAHostName() {
+  return "Cannot connect: host is not a host name. It takes only the name or address of the server, as in "
+         "host=db.example.com: no https://, port, path, user name or password. Those have options of their own (port, "
+         "useEncryption, basePath, uid, pwd), or give the whole address as uri.";
 }
 
 }  // namespace
 
+bool ConnectionTarget::ShowsHost() const {
+  if (host_in_doubt || host.empty() || host.size() > 253) return false;
+  const std::string bare = host.front() == '[' && host.back() == ']' ? host.substr(1, host.size() - 2) : host;
+  if (bare.find(':') != std::string::npos) {  // an IPv6 address, or user:password
+    boost::system::error_code ec;
+    boost::asio::ip::make_address(bare, ec);
+    return !ec;
+  }
+  return std::all_of(host.begin(), host.end(), [](unsigned char c) {
+    return c >= 0x80 || std::isalnum(c) || c == '.' || c == '-' || c == '_';
+  });
+}
+
+std::optional<std::string> HostProblem(const ConnectionTarget& target) {
+  if (target.host_in_doubt || target.ShowsHost() || target.host.find_first_of("@/\\?#: ") == std::string::npos) return std::nullopt;
+  return NotAHostName();
+}
+
 std::string ConnectionTarget::Origin() const {
-  const std::string name = OneLine(host);
-  return std::string(tls ? "https://" : "http://") + (name.find(':') == std::string::npos ? name : "[" + name + "]") + ":" +
-         std::to_string(port);
+  const std::string name = !ShowsHost() ? "(host)" : host.find(':') == std::string::npos || host.front() == '[' ? host : "[" + host + "]";
+  return std::string(tls ? "https://" : "http://") + name + ":" + std::to_string(port);
 }
 
 std::string ExplainConnectionError(const Error& error, const ConnectionTarget& target) {
+  std::string message = Explain(error, target);
+  // A token copied with its line end makes a request that servers refuse, or hang up on.
+  const bool broken = std::any_of(target.secrets.begin(), target.secrets.end(),
+                                  [](const std::string& secret) { return secret.find_first_of("\r\n") != std::string::npos; });
+  if (broken && ((error.status() >= 400 && error.status() < 500) || error.failure() == Failure::kNoHttpAnswer)) {
+    if (!message.empty() && message.back() != '.' && message.back() != ']') message += '.';
+    message += " The password or token has a line break in it: check that it was copied whole and alone.";
+  }
+  return message;
+}
+
+namespace {
+
+std::string Explain(const Error& error, const ConnectionTarget& target) {
   const std::string to = target.Origin();
-  if (auto refused = ClientCertificateFailure(error, target)) return *refused;
+  const bool answered = target.answered || error.answered();
   switch (error.failure()) {
     case Failure::kHostNotFound:
+      if (target.host_in_doubt) {
+        return "Cannot connect: the host name in the uri was not found. The uri has an @ in it, which it has no use for: a user "
+               "name and password belong in uid and pwd, after the uri and a semicolon." + Technical(error, target);
+      }
+      if (!target.ShowsHost()) return NotAHostName();
       return "Cannot connect to " + to + ": the host name " + OneLine(target.host) + " was not found. Check its spelling, and "
-             "that this computer is on the network (or VPN) that knows it." + Technical(error);
+             "that this computer is on the network (or VPN) that knows it." + Technical(error, target);
+    case Failure::kHostLookupFailed:
+      return "Cannot connect to " + to + ": the host name could not be looked up, because no name server (DNS) answered. Check "
+             "this computer's network (or VPN) connection." + Technical(error, target);
     case Failure::kConnectFailed:
       return "Cannot connect to " + to + ": nothing accepted the connection. Check that the server is running, and that the "
-             "host and port are right." + Technical(error);
+             "host and port are right." + Technical(error, target);
     case Failure::kConnectTimedOut:
       return "Timed out connecting to " + to + ". Check the host and port, and that no firewall is in the way (LoginTimeout "
              "sets how many seconds the driver waits).";
     case Failure::kHandshakeTimedOut:
       return "Timed out connecting to " + to + ": something accepted the connection, but did not answer the TLS handshake. "
-             "Check that the host and port are the server's; if the server runs without TLS, set " + kUnencrypted +
-             ". LoginTimeout sets how many seconds the driver waits.";
+             "Check that the host and port are the server's, and that it uses TLS there. LoginTimeout sets how many seconds the driver waits.";
     case Failure::kNoAnswer:
-      if (target.tls || target.answered) {
+      if (answered) {
+        return "Timed out waiting for " + to + ": the server is there, but did not finish an answer in time. Try again, or "
+               "allow more time with LoginTimeout (in seconds; a sign-in or a new session gets at least 120).";
+      }
+      if (target.tls) {
         return "Timed out waiting for an answer from " + to + ". Check that the host and port are the server's (LoginTimeout "
                "sets how many seconds the driver waits).";
       }
@@ -153,39 +273,53 @@ std::string ExplainConnectionError(const Error& error, const ConnectionTarget& t
              "how many seconds the driver waits.";
     case Failure::kNotTls:
       return "TLS failure with " + to + ": the server answered without TLS. Check the port; if the server is meant to run "
-             "without TLS, set " + kUnencrypted + "." + Technical(error);
+             "without TLS, set " + kUnencrypted + "." + Technical(error, target);
     case Failure::kHandshakeClosed:
       return "TLS failure with " + to + ": the server closed the connection during the TLS handshake. Check the host and "
-             "port; if the server runs without TLS, set " + kUnencrypted + "." + Technical(error);
+             "port, and that the server uses TLS there." + Technical(error, target);
     case Failure::kCertificateUntrusted:
     case Failure::kCertificateExpired:
     case Failure::kCertificateNotYetValid:
     case Failure::kCertificateWrongName:
     case Failure::kCertificateRefused:
+    case Failure::kCertificateChainIncomplete:
+    case Failure::kCertificateNameNotListed:
       return CertificateFailure(error, target);
+    case Failure::kClientCertificateRequired:
+      return "TLS failure with " + to + ": the server requires a client certificate, and none was sent. Set clientCertificate "
+             "and clientKey to the PEM files of a certificate the server accepts and of its private key." + Technical(error, target);
+    case Failure::kClientCertificateRefused:
+      return "TLS failure with " + to + ": the server refused the client certificate (clientCertificate). It must be current, not "
+             "revoked, and signed by a CA the server trusts." + Technical(error, target);
+    case Failure::kTlsAnswer:
+      return "Connection to " + to + " failed: the server uses TLS, and the connection does not. For TLS, " + EncryptionOn(target) + ".";
+    case Failure::kNotHttp:
+      return to + " answered, but not with HTTP: it is not a Chargewire server. Check the host and port." + Technical(error, target);
     case Failure::kNoHttpAnswer:
-      if (target.answered) return "The connection to " + to + " broke before the server's answer." + Technical(error);
+      if (answered) return "The connection to " + to + " broke before the end of the server's answer. Try again." + Technical(error, target);
       if (target.tls) {
         return "Connection to " + to + " failed: the server did not answer as a Chargewire server does. Check the host and "
-               "port." + Technical(error);
+               "port." + Technical(error, target);
       }
       return "Connection to " + to + " failed: the server did not answer an unencrypted request. If it uses TLS, " +
-             EncryptionOn(target) + "; otherwise check the host and port." + Technical(error);
+             EncryptionOn(target) + "; otherwise check the host and port." + Technical(error, target);
     case Failure::kNotChargewire:
       return AnotherServer(error, target);
     default:
       break;
   }
   // The server's own answer. It can't tell a missing password from a wrong one; the driver can.
-  if (error.status() == 401 && (target.auth_type == "basic" || target.auth_type == "password") &&
+  if (error.status() == 401 && (target.auth_type == "basic" || target.auth_type == "password") && !target.gave_token &&
       (!target.gave_user || !target.gave_password)) {
     const char* missing = target.gave_user ? "no password was given (set pwd)"
                           : target.gave_password ? "no user name was given (set uid)"
                                                  : "no user name or password was given (set uid and pwd)";
-    return "Sign-in to " + to + " failed: " + missing + ". The server's answer: " + OneLine(error.detail());
+    return "Sign-in to " + to + " failed: " + missing + ". The server's answer: " + Clean(error.detail(), target);
   }
   return WithServer(error, target);
 }
+
+}  // namespace
 
 std::optional<std::string> TlsFileProblem(const ConnectionTarget& target) {
   if (!target.tls) return std::nullopt;
@@ -206,13 +340,24 @@ std::optional<std::string> TlsFileProblem(const ConnectionTarget& target) {
         File{"clientKey", target.client_key, "a private key", "PRIVATE KEY-----"}}) {
     if (path.empty()) continue;
     const std::string start = "Cannot set up TLS for " + target.Origin() + ": ";
-    if (IsPemText(path)) return start + option + " must be the path of a PEM file, not the text of one.";
-    const std::string named = start + "the " + option + " file " + OneLine(path) + " ";
+    // What exists is a path, whatever its name.
     std::error_code ec;
-    const auto status = std::filesystem::status(path, ec);
-    if (status.type() == std::filesystem::file_type::not_found) return named + "does not exist.";
+    std::filesystem::file_status status;
+    std::filesystem::path place;
+    try {
+      place = PathOf(path);
+      status = std::filesystem::status(place, ec);
+    } catch (const std::exception&) {
+      status.type(std::filesystem::file_type::not_found);
+    }
+    if (!std::filesystem::exists(status)) {
+      if (IsPemText(path)) return start + option + " must be the path of a PEM file, not the text of one.";
+      if (ShowsPath(path)) return start + "the " + option + " file " + OneLine(path) + " does not exist.";
+      return start + option + " is not the path of a file that exists. It must be the path of a PEM file, not the text of one.";
+    }
+    const std::string named = start + "the " + option + " file " + OneLine(path) + " ";
     if (std::filesystem::is_directory(status)) return named + "is a folder; it must be a PEM file.";
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(place, std::ios::binary);
     if (!file) return named + "cannot be read. Check its permissions.";
     std::string text(1 << 20, '\0');
     file.read(text.data(), static_cast<std::streamsize>(text.size()));
@@ -301,7 +446,7 @@ std::string Suggestion(const std::string& name) {
   std::erase_if(plain, [](char c) { return c == '_' || c == '-' || c == ' '; });
   if (const auto alias = Aliases().find(plain); alias != Aliases().end()) return alias->second;
   std::string best;
-  size_t distance = std::max<size_t>(1, std::min<size_t>(3, plain.size() / 3)) + 1;
+  size_t distance = (plain.size() < 6 ? 1 : plain.size() < 12 ? 2 : 3) + 1;
   for (const auto& known : KnownOptions()) {
     const size_t d = EditDistance(plain, boost::algorithm::to_lower_copy(known));
     if (d < distance) {
@@ -318,16 +463,13 @@ bool IsConnectionOption(const std::string& name) { return KnownOptions().count(n
 
 std::optional<std::string> UnknownOptionWarning(const std::string& name) {
   if (IsConnectionOption(name) || ForeignOptions().count(name) != 0) return std::nullopt;
-  // A password with an unbraced ';' leaves its rest behind as a "name": show only what can be one.
-  const bool nameable = name.size() <= 64 && std::all_of(name.begin(), name.end(), [](unsigned char c) {
-    return (c < 0x80 && std::isalnum(c)) || c == '_' || c == '-' || c == '.' || c == ' ';
-  });
-  if (!nameable) {
-    return "An unknown connection option was ignored. A value that contains ; or { must be in braces: name={value}.";
+  // Close to a known one, it is a misspelling and can be named. Anything else may be the rest of a
+  // password with a ';' in it.
+  if (const auto meant = Suggestion(name); !meant.empty()) {
+    return "The connection option " + OneLine(name) + " is not known and was ignored. Did you mean " + meant + "?";
   }
-  std::string message = "The connection option " + name + " is not known and was ignored.";
-  if (const auto meant = Suggestion(name); !meant.empty()) message += " Did you mean " + meant + "?";
-  return message;
+  return "An unknown connection option was ignored. Check the spelling of the options, and put a value that contains ; or other "
+         "special characters in braces, as in pwd={value}, with } written as }}.";
 }
 
 }  // namespace driver::chargewire_odbc

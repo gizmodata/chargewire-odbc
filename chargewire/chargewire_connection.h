@@ -11,6 +11,7 @@
 
 #include "chargewire_client.h"
 #include "driver_profile.h"
+#include <chrono>
 #include <vector>
 
 #include "get_info_cache.h"
@@ -39,6 +40,8 @@ private:
   uint32_t LoginTimeoutSeconds(const ConnPropertyMap &properties);
 
 public:
+  // The least time each try of a sign-in or a new session is given (2 minutes). Tests shorten it.
+  static std::chrono::milliseconds min_sign_in_wait;
   static const std::vector<std::string> ALL_KEYS;
   static const std::string DSN;
   static const std::string DRIVER;

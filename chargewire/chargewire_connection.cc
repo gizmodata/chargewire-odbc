@@ -150,10 +150,11 @@ unsigned long Seconds(const Connection::ConnPropertyMap& p, const std::string& n
     try { seconds = std::stoul(value); } catch (...) { valid = false; }
   }
   if (!valid || seconds > kMost)
-    throw DriverException(name + " must be a whole number of seconds from 0 (" + zero + ") to 86400: " + value, "HY024");
+    throw DriverException(name + " must be a whole number of seconds from 0 (" + zero + ") to 86400", "HY024");
   return seconds;
 }
 }
+std::chrono::milliseconds ChargewireConnection::min_sign_in_wait = std::chrono::minutes(2);
 int DefaultPortForHost(const DriverProfile& profile, const std::string& host) {
   return profile.default_port_for_host ? profile.default_port_for_host(host) : profile.default_port;
 }
@@ -164,8 +165,8 @@ chargewire::client::ConnectOptions ChargewireConnection::BuildConnectOptions(con
   const auto port = Property(p, PORT, std::to_string(DefaultPortForHost(profile, o.host)));
   size_t used = 0;
   unsigned long n = 0;
-  try { n = std::stoul(port, &used); } catch (...) { throw DriverException("Invalid port: " + port, "HY024"); }
-  if (used != port.size() || n == 0 || n > 65535) throw DriverException("Invalid port: " + port, "HY024");
+  try { n = std::stoul(port, &used); } catch (...) { n = 0; }
+  if (used != port.size() || n == 0 || n > 65535) throw DriverException("Invalid port: it must be a number from 1 to 65535", "HY024");
   o.port = static_cast<uint16_t>(n);
   o.base_path = Property(p, "basePath", "/chargewire");
   if (o.base_path.empty() || o.base_path[0] != '/' || o.base_path.find_first_of("?#\r\n") != std::string::npos)
@@ -194,8 +195,9 @@ uint32_t ChargewireConnection::LoginTimeoutSeconds(const ConnPropertyMap& proper
 }
 void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::string>& missing_attr) {
   // First, so that a connection that fails names a misspelled option too.
+  std::set<std::string> warned;
   for (const auto& [name, value] : raw) {
-    if (auto warning = UnknownOptionWarning(name))
+    if (auto warning = UnknownOptionWarning(name); warning && warned.insert(*warning).second)
       diagnostics_.AddWarning(std::move(*warning), "01S00", odbcabstraction::ODBCErrorCodes_GENERAL_WARNING);
   }
   const auto properties = NormalizeConnectionProperties(raw);
@@ -208,10 +210,11 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     }
     auto options = BuildConnectOptions(properties);
     // The login timeout bounds reaching the server: connecting, the TLS handshake and its first
-    // answer. A sign-in may take at least 30 s, since a resuming server can hold one for 25 s;
-    // ResumeTimeout bounds the retries, and oauthTimeoutSeconds a person's browser sign-in.
+    // answer. Each try of a sign-in or a new session has that long, or min_sign_in_wait when it is
+    // longer: a server that is known to be one may be resuming or busy. ResumeTimeout bounds the retries, and oauthTimeoutSeconds a person's browser sign-in.
     if (const auto timeout = LoginTimeoutSeconds(properties); timeout > 0) {
       options.connect_timeout = options.login_timeout = std::chrono::seconds(timeout);
+      options.min_sign_in_wait = min_sign_in_wait;
     } else {
       options.connect_timeout = std::chrono::hours(24 * 365);  // the client library's 0 is no time at all
     }
@@ -224,6 +227,12 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     target.client_certificate = options.tls.cert_file;
     target.client_key = options.tls.key_file;
     target.from_uri = properties.find("uri") != properties.end();
+    const auto uri = Property(properties, "uri");
+    target.host_in_doubt = uri.find('@') != std::string::npos || boost::algorithm::icontains(uri, "%40");
+    for (const auto& name : {PWD, PASSWORD, TOKEN}) {
+      if (const auto secret = Property(properties, name); !secret.empty()) target.secrets.push_back(secret);
+    }
+    if (auto problem = HostProblem(target)) throw DriverException(*problem, "08S01");
     std::unique_ptr<chargewire::client::Client> client;
     try {
       client = std::make_unique<chargewire::client::Client>(options);
@@ -236,7 +245,8 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     const auto auth = boost::algorithm::to_lower_copy(Property(properties, AUTH_TYPE, "basic"));
     target.auth_type = auth;
     target.gave_user = !user.empty();
-    target.gave_password = !password.empty() || !Property(properties, TOKEN).empty();
+    target.gave_password = !password.empty();
+    target.gave_token = !Property(properties, TOKEN).empty();
     auto health = std::make_shared<SessionHealth>();
     health->explain = [target](const chargewire::client::Error& e) { return ExplainConnectionError(e, target); };
     // Whether the client library renews the token by itself: a password or certificate sign-in.
@@ -259,7 +269,7 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
       } else if (auth == "external") {
         const auto seconds = AsInt32(1, properties, "oauthTimeoutSeconds").value_or(300);
         client->SignInWithBrowser([&](const std::string& url) { OpenBrowser(url, Property(properties, "oauthBrowser")); }, std::chrono::seconds(seconds));
-      } else throw DriverException("Unsupported authType: " + auth, "HY024");
+      } else throw DriverException("Unsupported authType: use basic, token, token_exchange, client_certificate or external", "HY024");
     }, health.get());
     boost::json::object session_options;
     if (read_only_) session_options["read_only"] = true;

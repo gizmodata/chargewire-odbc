@@ -26,6 +26,7 @@ struct Answer {
   std::string content_type = "application/json";
   std::string body;
   std::map<std::string, std::string> headers;
+  bool drop = false;  // no answer: the connection is closed
 };
 
 inline Answer Resuming(const std::string& retry_after) {
@@ -77,6 +78,8 @@ class StubServer {
     for (const auto& [m, p] : seen_) n += m == method && p == path;
     return n;
   }
+  // Closes the next `n` connections as soon as they are made.
+  void DropConnections(int n) { drop_ = n; }
   // In a handler: the Authorization header of the request it is answering.
   static std::string& CurrentAuthorization() {
     thread_local std::string authorization;
@@ -108,6 +111,10 @@ class StubServer {
       boost::system::error_code ec;
       acceptor_.accept(*socket, ec);
       if (ec || stopping_) break;
+      if (drop_ > 0) {
+        drop_--;
+        continue;
+      }
       std::lock_guard lock(mutex_);
       open_.push_back(socket.get());
       connections_.emplace_back([this, socket] {
@@ -137,6 +144,10 @@ class StubServer {
       }
       CurrentAuthorization() = std::string(request[http::field::authorization]);
       const Answer answer = handler_(method, path, nth);
+      if (answer.drop) {
+        socket.shutdown(tcp::socket::shutdown_both, ec);
+        return;
+      }
       http::response<http::string_body> response(static_cast<http::status>(answer.status), 11);
       response.set(http::field::content_type, answer.content_type);
       for (const auto& [name, value] : answer.headers) response.set(name, value);
@@ -153,6 +164,7 @@ class StubServer {
   tcp::acceptor acceptor_;
   uint16_t port_ = 0;
   std::atomic<bool> stopping_ = false;
+  std::atomic<int> drop_ = 0;
   std::mutex mutex_;
   std::vector<tcp::socket*> open_;
   std::vector<std::pair<std::string, std::string>> seen_;

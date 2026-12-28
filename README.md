@@ -159,12 +159,18 @@ server statement timeout.
 The login timeout ends the wait for a server that can't be reached, or that takes the connection
 and never answers: `LoginTimeout` in the connection string or DSN, otherwise
 `SQL_ATTR_LOGIN_TIMEOUT` when the application sets it, otherwise 30 seconds. `0` means no limit.
-It covers the connection, the TLS handshake and the server's first answer. A sign-in gets at least
-30 seconds, since a server that is resuming may hold one up to 25 s; the retries for a resuming server
-(`ResumeTimeout`), a browser sign-in (`oauthTimeoutSeconds`) and statements have limits of their own.
+It covers the connection, the TLS handshake and the server's first answer. After that answer, each
+try of a sign-in or of opening the session gets this long too, and at least 120 seconds, since a server
+may be resuming or busy. The waits between tries for a resuming server (`ResumeTimeout`), a browser
+sign-in (`oauthTimeoutSeconds`) and statements have limits of their own. When a host name has several
+addresses, one that doesn't answer leaves time for the next. Looking the host name up is not covered:
+the system's resolver can't be interrupted, and a name server that doesn't answer can take some
+seconds more (on Linux, `options timeout` and `attempts` in `/etc/resolv.conf` set how many).
 
 A connection option the driver doesn't know is ignored with a warning: the connection succeeds with
-`SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`, naming the option and the nearest one there is. The
+`SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`. The warning names the option when it is close to one there
+is, with that one; otherwise it doesn't, since the rest of a password with a `;` in it looks like an
+option too. Put a value that contains `;` or other special characters in braces: `pwd={a;b}`. The
 keywords ODBC driver managers, Excel and OLE DB add for themselves (`DSN`, `APP`, `WSID`,
 `Trusted_Connection` and the like) are ignored silently.
 

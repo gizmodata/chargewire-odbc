@@ -7,10 +7,11 @@ Needs the Chargewire C++ SDK release with `ConnectOptions::login_timeout` and `E
 ### Added
 
 - `LoginTimeout` (seconds, default 30, `0` for no limit): how long connecting waits for a server
-  that can't be reached or never answers. It wins over `SQL_ATTR_LOGIN_TIMEOUT`.
+  that can't be reached or never answers. It wins over `SQL_ATTR_LOGIN_TIMEOUT`. Each try of a sign-in or
+  of opening the session has at least 120 s.
 - A connection option the driver doesn't know is reported: the connection succeeds with
-  `SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`, naming the option and the nearest known one, never
-  its value. Keywords that driver managers, Excel and OLE DB add for themselves are not reported.
+  `SQL_SUCCESS_WITH_INFO` and SQLSTATE `01S00`. An option close to a known one is named with that one;
+  any other is not, since it may be the rest of a password with a `;` in it. Keywords that driver managers, Excel and OLE DB add for themselves are not reported.
 
 ### Changed
 
@@ -25,11 +26,15 @@ Needs the Chargewire C++ SDK release with `ConnectOptions::login_timeout` and `E
 
 - Errors while connecting say what is wrong, with which server (`https://host:port`), and which
   option to change: a server without TLS or one that needs it, an untrusted, expired, not yet
-  valid or wrong-name certificate, a certificate file that is missing or not PEM, a password that was
-  not given, a host that is not found, and another web server on the port (which was "the sign-in
+  valid or wrong-name certificate, an intermediate CA trusted without the one above it, a client
+  certificate that the server requires or refused, a certificate file that is missing or not PEM, a
+  password that was not given, a host that is not found, and another web server on the port (which was "the sign-in
   answer has no access_token", or its HTML page). SQLSTATEs are as before.
-- An unknown parameter in a connection URI is named, with what to write instead: a connection option
-  goes after the URI, and `tls` is the only parameter.
+- No message repeats what may be a credential: a user name and password in `host` or in a URI, the text of
+  a key given where its file's path belongs, or the bad value of `port`, `authType` or a number of seconds.
+- A host name with a dead first address connects to the next one instead of using up the login timeout.
+- An unknown parameter in a connection URI is answered with what to write instead: a connection option goes
+  after the URI, and `tls` is the only parameter.
 - An answer with no body that closes the connection no longer crashes the driver.
 - macOS builds compile against the headers of the OpenSSL they link (openssl@3), not those of
   Homebrew's default OpenSSL 4 next to unixODBC's.

@@ -703,7 +703,8 @@ std::string ODBCConnection::getPropertiesFromConnString(const std::string& connS
     const auto equals = connStr.find('=', pos);
     const auto delimiter = connStr.find(';', pos);
     if (equals == std::string::npos || (delimiter != std::string::npos && delimiter < equals))
-      throw DriverException("Invalid connection string: expected key=value", "HY024");
+      throw DriverException("Invalid connection string: expected key=value. A value that contains ; { or } must be in braces, "
+                            "as in pwd={value}, with } written as }}", "HY024");
     std::string key = connStr.substr(pos, equals - pos);
     boost::trim(key);
     if (key.empty()) throw DriverException("Invalid connection string: empty property name", "HY024");
@@ -720,10 +721,12 @@ std::string ODBCConnection::getPropertiesFromConnString(const std::string& connS
           else { closed = true; break; }
         } else value += c;
       }
-      if (!closed) throw DriverException("Invalid connection string: unclosed braced value", "HY024");
+      if (!closed) throw DriverException("Invalid connection string: unclosed braced value. A value that starts with { "
+                                         "must end with }, with } inside it written as }}", "HY024");
       while (pos < connStr.size() && std::isspace(static_cast<unsigned char>(connStr[pos]))) ++pos;
       if (pos < connStr.size() && connStr[pos] != ';')
-        throw DriverException("Invalid connection string: text after braced value", "HY024");
+        throw DriverException("Invalid connection string: text after braced value. Inside braces, } must be "
+                              "written as }}", "HY024");
     } else {
       const auto end = connStr.find(';', pos);
       value = connStr.substr(pos, end == std::string::npos ? end : end - pos);

@@ -16,23 +16,21 @@ bool TlsValue(std::string value) {
   if (value == "false" || value == "0" || value == "f" || value == "no" || value == "off") return false;
   Invalid("tls must be true or false");
 }
-// `name`: the parameter's name when it can be shown, otherwise "".
+// `name`: the parameter's name when it is a connection option's, otherwise "" (what else is there
+// may be part of a credential).
 [[noreturn]] void UnknownParameter(const std::string& name, const std::string& scheme) {
-  const std::string which = name.empty() ? "it has a parameter that is not known" : "the parameter " + name + " is not known";
-  if (!name.empty() && IsConnectionOption(name)) {
+  const std::string which = name.empty() ? "it has a parameter that is not known" : name + " is not one of its parameters";
+  if (!name.empty() && !boost::iequals(name, "tls")) {
     Invalid(name + " is a connection option, not part of the URI: put it after the URI and a semicolon, as in uri=" +
             GetDriverProfile().uri_scheme + "://host:port;" + name + "=...");
   }
   if (scheme != "chargewire") Invalid(which + ". " + scheme + ":// takes none: it says by itself whether the server uses TLS");
   Invalid(which + ". The only one is tls (tls=false for a server without TLS); connection options go after the URI and a semicolon");
 }
-// Never show what could be a credential: only a plain name that was given a value, in a URI
-// that has no '@' in its parameters.
 std::string ShownParameter(const boost::urls::param_view& param, std::string_view query) {
   const std::string name(param.key);
-  const bool plain = param.has_value && !name.empty() && name.size() <= 40 && query.find('@') == std::string_view::npos &&
-                     name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == std::string::npos;
-  return plain ? name : "";
+  const bool known = IsConnectionOption(name) || boost::iequals(name, "tls");
+  return param.has_value && known && query.find('@') == std::string_view::npos ? name : "";
 }
 }
 ConnectionProperties NormalizeConnectionProperties(const ConnectionProperties& properties) {

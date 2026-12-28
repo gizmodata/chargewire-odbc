@@ -7,6 +7,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace driver::chargewire_odbc {
 
@@ -22,21 +23,34 @@ struct ConnectionTarget {
   std::string auth_type;       // lower case
   bool from_uri = false;       // a uri property was given
   bool gave_user = false;
-  bool gave_password = false;  // or a token
+  bool gave_password = false;
+  bool gave_token = false;
   // The server answered before (its discovery, on a lazy connect): its address and
-  // encryption are right.
+  // encryption are right. The client library knows it too (Error::answered).
   bool answered = false;
 
-  std::string Origin() const;  // https://db.example.com:31337
+  // host came from a uri whose shape is not certain (it has an @): it may hold a credential.
+  bool host_in_doubt = false;
+  // What the user gave to sign in with: taken out of any text a server or library sends.
+  std::vector<std::string> secrets;
+
+  // https://db.example.com:31337. A host that isn't one (a URL, user:password@host) is not repeated.
+  std::string Origin() const;
+  bool ShowsHost() const;
 };
 
 // The message for an error while connecting. Never repeats a credential or another server's page.
 std::string ExplainConnectionError(const chargewire::client::Error& error, const ConnectionTarget& target);
+// What is wrong with a host that no name server should be asked for (a URL, user:password@host), or
+// nothing.
+std::optional<std::string> HostProblem(const ConnectionTarget& target);
 // What is wrong with trustedCerts, clientCertificate or clientKey, or nothing.
 std::optional<std::string> TlsFileProblem(const ConnectionTarget& target);
 
 // The warning for a connection option this driver doesn't have, or nothing: it has it, or it is
-// one that driver managers and tools add for themselves. Never shows the option's value.
+// one that driver managers and tools add for themselves. Never shows the option's value, and its
+// name only when it is close to one there is: the rest of a password with an unbraced ';' looks
+// like an option too.
 std::optional<std::string> UnknownOptionWarning(const std::string& name);
 // Whether `name` is one of the driver's connection options, in any case.
 bool IsConnectionOption(const std::string& name);
