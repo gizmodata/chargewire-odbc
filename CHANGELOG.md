@@ -39,6 +39,8 @@ Needs the Chargewire C++ SDK release with `ConnectOptions::login_timeout` and `E
 - An unknown parameter in a connection URI is answered with what to write instead: a connection option goes
   after the URI, and `tls` is the only parameter.
 - An answer with no body that closes the connection no longer crashes the driver.
+- On Windows, a certificate or key file with a non-ASCII letter in its path (`C:\Users\Zoë\ca.pem`) can be
+  read.
 - macOS builds compile against the headers of the OpenSSL they link (openssl@3), not those of
   Homebrew's default OpenSSL 4 next to unixODBC's.
 
