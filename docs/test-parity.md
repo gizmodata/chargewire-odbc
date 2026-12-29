@@ -1,12 +1,12 @@
 # Regression coverage
 
 Baseline: GizmoSQL ODBC 1.1.3, commit `99d236a`, with 174 GoogleTest cases.
-The generic Chargewire binary has 292 cases: the original assertions, equivalent native
+The generic Chargewire binary has 295 cases: the original assertions, equivalent native
 TCP/TLS option tests, connection-option/string, URI and DSN-editor regressions, parameter-array
 regressions (column-wise/row-wise addresses, bind offsets, refusals, conversions), session-loss
 error mapping, the pre-rename protocol fallback, and five ResumeTimeout cases against a stub
 server that answers `server_resuming` (retries then success, the deadline's `HYT01`, `0` for one
-attempt, invalid values, a sign-in held 25 s under a 5 s login timeout), and 35 cases of
+attempt, invalid values, a sign-in held 25 s under a 5 s login timeout), and 38 cases of
 connections that fail (nothing listening, unknown host, a server that never answers over HTTP and
 TLS, encryption that does not match either way, another web server, untrusted/expired/not yet
 valid/wrong-name certificates, an intermediate CA alone, client certificates required or refused,

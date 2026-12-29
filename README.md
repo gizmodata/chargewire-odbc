@@ -163,7 +163,9 @@ It covers the connection, the TLS handshake and the server's first answer. After
 try of a sign-in or of opening the session gets this long too, and at least 120 seconds, since a server
 may be resuming or busy. The waits between tries for a resuming server (`ResumeTimeout`), a browser
 sign-in (`oauthTimeoutSeconds`) and statements have limits of their own. When a host name has several
-addresses, one that doesn't answer leaves time for the next. Looking the host name up is not covered:
+addresses, one that doesn't answer leaves time for the next: each of them costs up to one second for
+every new connection to the server, and a login makes three (the first answer, the sign-in and the
+session), so with dead addresses a login can take longer than `LoginTimeout` in all. Looking the host name up is not covered:
 the system's resolver can't be interrupted, and a name server that doesn't answer can take some
 seconds more (on Linux, `options timeout` and `attempts` in `/etc/resolv.conf` set how many).
 

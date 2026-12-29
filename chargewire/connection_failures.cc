@@ -90,15 +90,53 @@ bool ShowsPath(const std::string& value) {
          (value.size() > 2 && std::isalpha(static_cast<unsigned char>(value[0])) && value[1] == ':' && (value[2] == '\\' || value[2] == '/'));
 }
 
+std::string PercentDecoded(const std::string& text) {
+  const auto digit = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+  std::string out;
+  for (size_t i = 0; i < text.size(); i++) {
+    if (text[i] == '%' && i + 2 < text.size() && std::isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+      out += static_cast<char>(digit(text[i + 1]) * 16 + digit(text[i + 2]));
+      i += 2;
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
 void Hide(std::string& text, const std::string& what, const char* instead) {
   if (what.size() >= 4) boost::algorithm::replace_all(text, what, instead);
 }
 
+// Whether `text` has `part` in it, in any case; a part of one or two characters as a word of its own.
+bool Mentions(const std::string& text, const std::string& part) {
+  if (part.empty()) return false;
+  if (part.size() > 2) return boost::algorithm::icontains(text, part);
+  std::vector<std::string> words;
+  boost::algorithm::split(words, text, [](unsigned char c) { return c < 0x80 && !std::isalnum(c); });
+  return std::any_of(words.begin(), words.end(), [&](const std::string& word) { return boost::iequals(word, part); });
+}
+
+// Whether `text` repeats any of an address that may hold a credential.
+bool RepeatsDoubtfulAddress(const std::string& text, const ConnectionTarget& target) {
+  if (target.ShowsHost()) return false;
+  if (Mentions(text, target.host)) return true;
+  if (!target.host_in_doubt) return false;  // the port and the path are options of their own
+  if (Mentions(text, std::to_string(target.port))) return true;
+  for (const auto& path : {target.base_path, PercentDecoded(target.base_path)}) {
+    std::vector<std::string> parts;
+    boost::algorithm::split(parts, path, boost::algorithm::is_any_of("/@"));
+    if (path != "/chargewire" && std::any_of(parts.begin(), parts.end(), [&](const std::string& part) { return Mentions(text, part); })) return true;
+  }
+  return false;
+}
+
 // What a server, the client library or OpenSSL says, without what the user gave as a secret or by
-// mistake in another option.
+// mistake in another option. Nothing when it repeats an address that is in doubt.
 std::string Clean(std::string text, const ConnectionTarget& target) {
+  if (RepeatsDoubtfulAddress(text, target)) return "";
   for (const auto& secret : target.secrets) Hide(text, secret, "***");
-  if (!target.ShowsHost()) Hide(text, target.host, "(host)");
   for (const auto& path : {target.trusted_certs, target.client_certificate, target.client_key}) {
     if (!path.empty() && !ShowsPath(path)) Hide(text, path, "(path)");
   }
@@ -115,6 +153,18 @@ std::string EncryptionOn(const ConnectionTarget& target) {
   return std::string("set useEncryption=true") + (target.from_uri ? " (it overrides the uri)" : "");
 }
 
+// The host as a message names it.
+std::string HostName(const ConnectionTarget& target) {
+  if (target.ShowsHost()) return OneLine(target.host);
+  return target.from_uri ? "the host in the uri" : "the host it was given";
+}
+
+// The start of a sentence: "The server answered".
+std::string Capital(std::string text) {
+  if (text.starts_with("the ")) text[0] = 'T';
+  return text;
+}
+
 std::string CertificateFailure(const Error& error, const ConnectionTarget& target) {
   const std::string start = "TLS failure with " + target.Origin() + ": the server's certificate ";
   switch (error.failure()) {
@@ -126,14 +176,15 @@ std::string CertificateFailure(const Error& error, const ConnectionTarget& targe
              "is not valid yet. Check the clocks of this computer and the server." + Technical(error, target);
     case Failure::kCertificateWrongName:
       if (error.technical().starts_with("it is for ")) {
-        return start + "is not for " + OneLine(target.host) + ". Set host to a name the certificate is for, or have the "
+        return start + "is not for " + HostName(target) + ". Set host to a name the certificate is for, or have the "
                "certificate issued again with this one among its subject alternative names." + Technical(error, target);
       }
-      return start + "is not for " + OneLine(target.host) + ". Have it issued again with this name among its subject "
+      return start + "is not for " + HostName(target) + ". Have it issued again with this name among its subject "
              "alternative names." + Technical(error, target);
     case Failure::kCertificateNameNotListed:
-      return start + "names " + OneLine(target.host) + " only as its Common Name, which does not count for an IP address. Have "
-             "it issued again with this address among its subject alternative names (IP:" + OneLine(target.host) + "), or set "
+      return start + "names " + HostName(target) + " only as its Common Name, which does not count for an IP address. Have "
+             "it issued again with this address among its subject alternative names" +
+             (target.ShowsHost() ? " (IP:" + OneLine(target.host) + ")" : std::string()) + ", or set "
              "host to a host name the certificate is for." + Technical(error, target);
     case Failure::kCertificateChainIncomplete:
       if (target.trusted_certs.empty()) {
@@ -159,11 +210,11 @@ std::string CertificateFailure(const Error& error, const ConnectionTarget& targe
 std::string AnotherServer(const Error& error, const ConnectionTarget& target) {
   const std::string status = "HTTP " + std::to_string(error.status());
   if (error.status() == 502 || error.status() == 503 || error.status() == 504) {
-    return target.Origin() + " answered " + status + ", but not as a Chargewire server does: the answer may come from a "
+    return Capital(target.Origin()) + " answered " + status + ", but not as a Chargewire server does: the answer may come from a "
            "proxy or load balancer whose server is down or still starting. Check that the server is running, and the "
            "host and port.";
   }
-  std::string message = target.Origin() + " answered, but not as a Chargewire server does (" + status + "). Check the host and port";
+  std::string message = Capital(target.Origin()) + " answered, but not as a Chargewire server does (" + status + "). Check the host and port";
   if (target.base_path != "/chargewire") {
     // Shown when it is a plain path; a uri taken apart wrongly can leave a credential in it.
     const bool plain = !target.host_in_doubt && target.base_path.size() <= 100 &&
@@ -182,8 +233,11 @@ std::string AnotherServer(const Error& error, const ConnectionTarget& target) {
 
 std::string WithServer(const Error& error, const ConnectionTarget& target) {
   std::string message = Clean(error.detail(), target);
-  if (message.empty()) message = OneLine(error.code());
-  if (message.find(target.Origin()) == std::string::npos) message += " (server " + target.Origin() + ")";
+  if (message.empty()) message = Clean(error.code(), target);
+  if (message.empty()) {
+    message = error.status() == 0 ? "The connection to the server failed" : "The server refused the request (HTTP " + std::to_string(error.status()) + ")";
+  }
+  if (target.ShowsHost() && message.find(target.Origin()) == std::string::npos) message += " (server " + target.Origin() + ")";
   if (error.code() == "server_resuming") message += ". ResumeTimeout sets how many seconds the driver keeps trying.";
   return message;
 }
@@ -217,9 +271,12 @@ std::optional<std::string> HostProblem(const ConnectionTarget& target) {
 }
 
 std::string ConnectionTarget::Origin() const {
-  const std::string name = !ShowsHost() ? "(host)" : host.find(':') == std::string::npos || host.front() == '[' ? host : "[" + host + "]";
+  if (!ShowsHost()) return "the server";
+  const std::string name = host.find(':') == std::string::npos || host.front() == '[' ? host : "[" + host + "]";
   return std::string(tls ? "https://" : "http://") + name + ":" + std::to_string(port);
 }
+
+std::string CleanText(std::string text, const ConnectionTarget& target) { return Clean(std::move(text), target); }
 
 std::string ExplainConnectionError(const Error& error, const ConnectionTarget& target) {
   std::string message = Explain(error, target);
@@ -229,6 +286,10 @@ std::string ExplainConnectionError(const Error& error, const ConnectionTarget& t
   if (broken && ((error.status() >= 400 && error.status() < 500) || error.failure() == Failure::kNoHttpAnswer)) {
     if (!message.empty() && message.back() != '.' && message.back() != ']') message += '.';
     message += " The password or token has a line break in it: check that it was copied whole and alone.";
+  }
+  if (target.host_in_doubt && (error.failure() != Failure::kNone || error.status() == 0) && error.failure() != Failure::kHostNotFound) {
+    message += " The uri has an @ in it: if that is from a user name and password, they belong in uid and pwd, after the uri and a "
+               "semicolon.";
   }
   return message;
 }
@@ -294,7 +355,7 @@ std::string Explain(const Error& error, const ConnectionTarget& target) {
     case Failure::kTlsAnswer:
       return "Connection to " + to + " failed: the server uses TLS, and the connection does not. For TLS, " + EncryptionOn(target) + ".";
     case Failure::kNotHttp:
-      return to + " answered, but not with HTTP: it is not a Chargewire server. Check the host and port." + Technical(error, target);
+      return Capital(to) + " answered, but not with HTTP: it is not a Chargewire server. Check the host and port." + Technical(error, target);
     case Failure::kNoHttpAnswer:
       if (answered) return "The connection to " + to + " broke before the end of the server's answer. Try again." + Technical(error, target);
       if (target.tls) {
@@ -314,7 +375,8 @@ std::string Explain(const Error& error, const ConnectionTarget& target) {
     const char* missing = target.gave_user ? "no password was given (set pwd)"
                           : target.gave_password ? "no user name was given (set uid)"
                                                  : "no user name or password was given (set uid and pwd)";
-    return "Sign-in to " + to + " failed: " + missing + ". The server's answer: " + Clean(error.detail(), target);
+    const auto answer = Clean(error.detail(), target);
+    return "Sign-in to " + to + " failed: " + missing + "." + (answer.empty() ? "" : " The server's answer: " + answer);
   }
   return WithServer(error, target);
 }

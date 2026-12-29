@@ -32,6 +32,9 @@ Needs the Chargewire C++ SDK release with `ConnectOptions::login_timeout` and `E
   answer has no access_token", or its HTML page). SQLSTATEs are as before.
 - No message repeats what may be a credential: a user name and password in `host` or in a URI, the text of
   a key given where its file's path belongs, or the bad value of `port`, `authType` or a number of seconds.
+  When a `uri` has an `@` in it, no message shows its host, port or path either.
+- A `token` with a line break or another control character within it is refused before anything is sent; it
+  broke the request's header. White space after a token (one read from a file) is dropped.
 - A host name with a dead first address connects to the next one instead of using up the login timeout.
 - An unknown parameter in a connection URI is answered with what to write instead: a connection option goes
   after the URI, and `tls` is the only parameter.

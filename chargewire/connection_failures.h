@@ -29,18 +29,23 @@ struct ConnectionTarget {
   // encryption are right. The client library knows it too (Error::answered).
   bool answered = false;
 
-  // host came from a uri whose shape is not certain (it has an @): it may hold a credential.
+  // The address came from a uri whose shape is not certain (it has an @): any of host, port and
+  // base_path may be part of a credential.
   bool host_in_doubt = false;
   // What the user gave to sign in with: taken out of any text a server or library sends.
   std::vector<std::string> secrets;
 
-  // https://db.example.com:31337. A host that isn't one (a URL, user:password@host) is not repeated.
+  // https://db.example.com:31337, or "the server" when the host is in doubt or isn't one (a URL,
+  // user:password@host): then neither it nor the port is repeated.
   std::string Origin() const;
   bool ShowsHost() const;
 };
 
 // The message for an error while connecting. Never repeats a credential or another server's page.
 std::string ExplainConnectionError(const chargewire::client::Error& error, const ConnectionTarget& target);
+// What a server or library said, on one line and without what the user gave as a secret; nothing when
+// it repeats an address that is in doubt.
+std::string CleanText(std::string text, const ConnectionTarget& target);
 // What is wrong with a host that no name server should be asked for (a URL, user:password@host), or
 // nothing.
 std::optional<std::string> HostProblem(const ConnectionTarget& target);

@@ -140,6 +140,17 @@ std::string QuoteIdentifier(const std::string& s) {
 }
 }
 namespace {
+// A token that goes in a request header. White space after it (a token read from a file) is not part
+// of it; a line break or another control character within it would end the header early.
+std::string HeaderToken(const Connection::ConnPropertyMap& p) {
+  std::string token = Property(p, ChargewireConnection::TOKEN);
+  token.erase(token.find_last_not_of(" \t\r\n\v\f") + 1);
+  if (std::any_of(token.begin(), token.end(), [](unsigned char c) { return c < 0x20 || c == 0x7F; })) {
+    throw DriverException("token has a line break or another control character in it, so it was not sent. Check that the token was "
+                          "copied whole and alone.", "28000");
+  }
+  return token;
+}
 // A property that is a whole number of seconds up to a day; `zero` says what 0 means.
 unsigned long Seconds(const Connection::ConnPropertyMap& p, const std::string& name, const std::string& fallback, const char* zero) {
   const auto value = Property(p, name, fallback);
@@ -230,7 +241,16 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     const auto uri = Property(properties, "uri");
     target.host_in_doubt = uri.find('@') != std::string::npos || boost::algorithm::icontains(uri, "%40");
     for (const auto& name : {PWD, PASSWORD, TOKEN}) {
-      if (const auto secret = Property(properties, name); !secret.empty()) target.secrets.push_back(secret);
+      const auto secret = Property(properties, name);
+      if (secret.empty()) continue;
+      target.secrets.push_back(secret);
+      // A server may repeat only the line, or the part without white space, that it took for all of it.
+      std::vector<std::string> lines;
+      boost::algorithm::split(lines, secret, boost::algorithm::is_any_of("\r\n"));
+      for (auto& line : lines) {
+        boost::algorithm::trim(line);
+        if (line != secret && !line.empty()) target.secrets.push_back(line);
+      }
     }
     if (auto problem = HostProblem(target)) throw DriverException(*problem, "08S01");
     std::unique_ptr<chargewire::client::Client> client;
@@ -238,7 +258,7 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
       client = std::make_unique<chargewire::client::Client>(options);
     } catch (const chargewire::client::Error& e) {
       if (auto problem = TlsFileProblem(target)) throw DriverException(*problem);
-      throw DriverException("Cannot set up TLS for " + target.Origin() + ": " + e.detail());
+      throw DriverException("Cannot set up TLS for " + target.Origin() + ": " + CleanText(e.detail(), target));
     }
     const auto user = Property(properties, UID, Property(properties, USER_ID, Property(properties, USER)));
     const auto password = Property(properties, PWD, Property(properties, PASSWORD));
@@ -249,11 +269,12 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
     target.gave_token = !Property(properties, TOKEN).empty();
     auto health = std::make_shared<SessionHealth>();
     health->explain = [target](const chargewire::client::Error& e) { return ExplainConnectionError(e, target); };
+    health->clean = [target](const std::string& text) { return CleanText(text, target); };
     // Whether the client library renews the token by itself: a password or certificate sign-in.
     bool renewable = false;
     ThrowChargewireErrors([&] {
       if (auth == "token" || auth == "access_token") {
-        auto token = Property(properties, TOKEN);
+        const auto token = HeaderToken(properties);
         if (token.empty()) throw DriverException("token is required for authType=token", "28000");
         client->SetAccessToken(token);
       } else if (auth == "token_exchange") {
@@ -261,7 +282,7 @@ void ChargewireConnection::Connect(const ConnPropertyMap& raw, std::vector<std::
         if (token.empty()) throw DriverException("token is required for authType=access_token", "28000");
         client->SignInWithToken(token);
       } else if (auth == "basic" || auth == "password") {
-        if (!Property(properties, TOKEN).empty()) client->SetAccessToken(Property(properties, TOKEN));
+        if (const auto token = HeaderToken(properties); !token.empty()) client->SetAccessToken(token);
         else { client->SignInWithPassword(user, password); renewable = true; }
       } else if (auth == "client_certificate" || auth == "mtls") {
         client->SignInWithClientCertificate();

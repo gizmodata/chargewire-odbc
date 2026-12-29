@@ -42,12 +42,15 @@ struct SessionHealth {
   // While connecting (a lazy connection connects with its first request that does work): the
   // message for an error (ExplainConnectionError). Once connected, errors keep their own text.
   std::function<std::string(const chargewire::client::Error&)> explain;
+  // And what the server says, without what the user gave as a secret (CleanText).
+  std::function<std::string(const std::string&)> clean;
   std::atomic<bool> connected{false};
   std::string MessageOf(const chargewire::client::Error& e) const { return explain && !connected ? explain(e) : e.detail(); }
+  std::string DetailOf(const chargewire::client::Error& e) const { return clean && !connected ? clean(e.detail()) : e.detail(); }
 };
 // The SQLSTATE and message for an error that says the session is gone, or nothing.
-inline std::optional<std::pair<std::string, std::string>> SessionLoss(const chargewire::client::Error& e) {
-  const std::string server = " (server: " + e.detail() + ")";
+inline std::optional<std::pair<std::string, std::string>> SessionLoss(const chargewire::client::Error& e, const std::string& detail) {
+  const std::string server = " (server: " + detail + ")";
   if (e.code() == "session_not_found") {
     return std::make_pair(std::string("08S01"),
         "The server no longer has this connection's session (it was closed, evicted after idling, or the "
@@ -75,7 +78,7 @@ inline std::optional<std::pair<std::string, std::string>> SessionLoss(const char
 // or nothing. After token_revoked, credentials_changed or principal_dropped the driver must not
 // sign in again by itself, and token_expired is final for a token the library doesn't renew
 // (an access token given in the connection string, a token exchange, a browser sign-in).
-inline std::optional<std::pair<std::string, std::string>> TokenRefusal(const chargewire::client::Error& e, bool renewable) {
+inline std::optional<std::pair<std::string, std::string>> TokenRefusal(const chargewire::client::Error& e, bool renewable, const std::string& detail) {
   if (e.code() != "invalid_token") return std::nullopt;
   const std::string& reason = e.reason();
   const bool lasting = reason == "token_revoked" || reason == "credentials_changed" || reason == "principal_dropped" ||
@@ -83,7 +86,7 @@ inline std::optional<std::pair<std::string, std::string>> TokenRefusal(const cha
   if (!lasting) return std::nullopt;
   return std::make_pair(std::string("28000"),
       "The server refused this connection's access token (invalid_token, reason " + reason + "). The request "
-      "did not run; reconnect to continue (server: " + e.detail() + ")");
+      "did not run; reconnect to continue (server: " + detail + ")");
 }
 // Preserve server SQLSTATEs across the C ABI, including authentication, query errors,
 // timeouts and cancellation. A transport failure is a communication-link failure.
@@ -91,8 +94,9 @@ template <class F> decltype(auto) ThrowChargewireErrors(F&& f, SessionHealth* he
   try { return std::forward<F>(f)(); }
   catch (const chargewire::client::Error& e) {
     if (health && e.code() == "client_read_only_not_confirmed") { health->lost = true; health->read_only_failed = true; }
-    auto loss = SessionLoss(e);
-    if (!loss) loss = TokenRefusal(e, health && health->renewable);
+    const std::string detail = health ? health->DetailOf(e) : e.detail();
+    auto loss = SessionLoss(e, detail);
+    if (!loss) loss = TokenRefusal(e, health && health->renewable, detail);
     if (loss) {
       if (health) health->lost = true;
       throw odbcabstraction::DriverException(loss->second, loss->first);

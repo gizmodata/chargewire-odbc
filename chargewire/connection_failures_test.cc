@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -409,6 +410,49 @@ TEST(ConnectionFailures, AUriWithACredentialInItIsNotRepeated) {
   }
 }
 
+// joe:2718/x@h as a password and a host: taken apart as a uri, all of it is host, port and path.
+TEST(ConnectionFailures, NothingOfAnAddressInDoubtIsRepeated) {
+  const TestFolder folder;
+  const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  const auto roots = folder.Write("ca.pem", ca.certificate);
+  const auto check = [&](const std::string& scheme, uint16_t port, const std::string& says, const Properties& extra = {}) {
+    for (const auto* path : {"/hunter2@h", "/x/hunter2%40h"}) {
+      Properties properties = {{"uri", scheme + "://127.0.0.1:" + std::to_string(port) + path}, {"uid", "joe"}, {"pwd", "s3cret-pw"}, {"LoginTimeout", "20"}};
+      for (const auto& [key, value] : extra) properties[key] = value;
+      const auto failed = ConnectError(properties);
+      EXPECT_TRUE(failed.Has(says)) << failed;
+      EXPECT_FALSE(failed.Has(std::to_string(port))) << failed;
+      EXPECT_FALSE(failed.Has("127.0.0.1")) << failed;
+      EXPECT_FALSE(failed.Has("hunter2")) << failed;
+      EXPECT_FALSE(failed.Has("the server the server")) << failed;
+    }
+  };
+  check("http", ClosedPort(), "Cannot connect to the server: nothing accepted the connection.");
+  check("chargewire", ClosedPort(), "The uri has an @ in it: if that is from a user name and password, they belong in uid and pwd");
+  ScriptedListener silent(std::nullopt);
+  check("http", silent.port(), "Timed out waiting for an answer from the server: ", {{"LoginTimeout", "1"}});
+  check("https", silent.port(), "Timed out connecting to the server: ", {{"LoginTimeout", "1"}});
+  ScriptedListener web(HttpAnswer("404 Not Found", ""));
+  check("http", web.port(), "The server answered, but not as a Chargewire server does (HTTP 404). Check the host and port, and basePath.");
+  check("https", web.port(), "TLS failure with the server: the server answered without TLS.");
+  check("https", web.port(), "Cannot set up TLS for the server: the trustedCerts file /no/such.pem does not exist.", {{"trustedCerts", "/no/such.pem"}});
+  ScriptedListener other(HttpAnswer("200 OK", ""), MakeCertificate("DNS:other.example", -1, 1, &ca));
+  check("https", other.port(), "the server's certificate is not for the host in the uri. Set host to a name the certificate is for", {{"trustedCerts", roots}});
+  check("https", other.port(), "TLS failure with the server: the server's certificate is not trusted");
+  ScriptedListener common_name(HttpAnswer("200 OK", ""), MakeCertificate("", -1, 1, &ca, false, "127.0.0.1"));
+  check("https", common_name.port(), "names the host in the uri only as its Common Name, which does not count for an IP address", {{"trustedCerts", roots}});
+  // A server that repeats the address, in its text or its code.
+  std::string port;
+  std::atomic<int> tries = 0;
+  StubServer echoes([&](const std::string& method, const std::string& path, int) -> Answer {
+    if (method == "GET") return Serving(method, "/chargewire");
+    const std::string address = "http://127.0.0.1:" + port + path;
+    return {403, "application/problem+json", R"({"status":403,"code":")" + (tries++ % 2 == 0 ? "refused" : address) + R"(","detail":")" + address + R"("})", {}};
+  });
+  port = echoes.Properties().at("port");
+  check("http", static_cast<uint16_t>(std::stoi(port)), "refused");
+}
+
 TEST(ConnectionFailures, WhatAServerRepeatsOfASecretIsNotShown) {
   StubServer echoes([](const std::string& method, const std::string& path, int) -> Answer {
     if (path != kToken) return Serving(method, path);
@@ -472,7 +516,7 @@ TEST(ConnectionFailures, AMissingPasswordIsSaidToBeMissing) {
   EXPECT_TRUE(no_password.Has("no password was given (set pwd)")) << no_password;
   properties.erase("uid");
   EXPECT_TRUE(ConnectError(properties).Has("no user name or password was given (set uid and pwd)"));
-  // A token needs neither, and one with a line break in it is not whole.
+  // A token needs neither.
   StubServer no_token([](const std::string& method, const std::string& path, int) -> Answer {
     if (path != kSessions) return Serving(method, path);
     return {401, "application/problem+json", R"({"status":401,"code":"unauthorized","detail":"bad token"})", {}};
@@ -483,9 +527,47 @@ TEST(ConnectionFailures, AMissingPasswordIsSaidToBeMissing) {
   const auto refused = ConnectError(with_token);
   EXPECT_EQ(refused.message.find("bad token (server http://127.0.0.1:"), 0u) << refused;
   EXPECT_FALSE(refused.Has("was given")) << refused;
-  with_token["token"] = "s3cret\nmore";
-  const auto broken = ConnectError(with_token);
-  EXPECT_TRUE(broken.Has("The password or token has a line break in it")) << broken;
+}
+
+// The token goes in a request header, where a line break ends the header and starts another.
+TEST(ConnectionFailures, ATokenThatWouldBreakItsHeaderIsNotSent) {
+  std::mutex mutex;
+  std::string sent;
+  StubServer stub([&](const std::string& method, const std::string& path, int) {
+    std::lock_guard lock(mutex);
+    if (path == kSessions && method == "POST") sent = StubServer::CurrentAuthorization();
+    return Serving(method, path);
+  });
+  for (const auto* auth : {"token", "access_token", "basic"}) {
+    for (const auto* token : {"s3cret\nmore", "s3cret\r\nX-Added: 1", "\ns3cret", "s3cret\tmore", "s3cret\x01", "s3cret\x7Fmore"}) {
+      const auto refused = ConnectError(stub.Properties({{"authType", auth}, {"token", token}}));
+      EXPECT_EQ(refused.state, "28000") << refused;
+      EXPECT_EQ(refused.message.find("token has a line break or another control character in it, so it was not sent."), 0u) << refused;
+      EXPECT_FALSE(refused.Has("more") || refused.Has("Added")) << refused;
+    }
+    // What is read from a file ends in a line break, or a space: the released driver connected with some of these.
+    for (const auto* end : {"", " ", "\t", "\r\n", "\n", " \n\n"}) {
+      ChargewireConnection connection(odbcabstraction::V_3);
+      std::vector<std::string> missing;
+      EXPECT_NO_THROW(connection.Connect(stub.Properties({{"authType", auth}, {"token", std::string("a-token") + end}}), missing));
+      connection.Close();
+      std::lock_guard lock(mutex);
+      EXPECT_EQ(sent, "Bearer a-token");
+      sent.clear();
+    }
+  }
+}
+
+// A password goes in the request's body, where any character may stand: it is sent as it was given.
+TEST(ConnectionFailures, APasswordIsSentAsItWasGiven) {
+  StubServer echoes([](const std::string& method, const std::string& path, int) -> Answer {
+    if (path != kToken) return Serving(method, path);
+    return {401, "application/problem+json", R"({"status":401,"code":"invalid_credentials","detail":"no user joe with s3cret-pw"})", {}};
+  });
+  const auto failed = ConnectError(echoes.Properties({{"pwd", "s3cret-pw\nmore "}}));  // checks for s3cret
+  EXPECT_TRUE(failed.Has("no user joe with ***")) << failed;
+  EXPECT_TRUE(failed.Has("The password or token has a line break in it")) << failed;
+  EXPECT_NE(echoes.Body("POST", kToken).find(R"("password":"s3cret-pw\nmore ")"), std::string::npos);
 }
 
 TEST(ConnectionFailures, AnEmptyPasswordAServerAcceptsStillConnects) {
