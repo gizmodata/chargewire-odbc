@@ -9,6 +9,8 @@
 #include <odbcabstraction/exceptions.h>
 #include <odbcabstraction/platform.h>
 #include <odbcabstraction/spi/statement.h>
+#include <openssl/crypto.h>
+#include <openssl/opensslv.h>
 #include <sql.h>
 
 #include <algorithm>
@@ -88,6 +90,12 @@ class ShortSignInWait {
 
 std::string Http(uint16_t port) { return "http://127.0.0.1:" + std::to_string(port); }
 std::string Https(uint16_t port) { return "https://127.0.0.1:" + std::to_string(port); }
+
+// Built with one OpenSSL's headers and linked with another's library, TLS may misbehave in any way.
+TEST(Build, OpenSslsHeadersAreThoseOfTheLibraryLinked) {
+  EXPECT_EQ(OPENSSL_VERSION_MAJOR, OPENSSL_version_major()) << OPENSSL_VERSION_TEXT << " / " << OpenSSL_version(OPENSSL_VERSION);
+  EXPECT_EQ(OPENSSL_VERSION_MINOR, OPENSSL_version_minor()) << OPENSSL_VERSION_TEXT << " / " << OpenSSL_version(OPENSSL_VERSION);
+}
 
 TEST(ConnectionFailures, NothingListens) {
   const auto port = ClosedPort();
